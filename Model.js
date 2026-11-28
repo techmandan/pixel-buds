@@ -3,14 +3,46 @@
 var NOISE_OFF = "off"
 var NOISE_ANC = "active"
 var NOISE_TRANSPARENCY = "aware"
+var NOISE_ADAPTIVE = "adaptive"
 var NOISE_UNKNOWN = ""
 
 var LEVEL_UNKNOWN = -1
 
 var GLYPH_CHECK = "✓"
 
+var EQ_PRESETS = [
+  { id: "balanced", label: "Balanced", bands: [0.0, 0.0, 0.0, 0.0, 0.0] },
+  { id: "heavy_bass", label: "Heavy Bass", bands: [4.0, 3.0, 0.0, 0.0, 0.0] },
+  { id: "light_bass", label: "Light Bass", bands: [2.0, 2.0, 0.0, 0.0, 0.0] },
+  { id: "vocal_boost", label: "Vocal", bands: [0.0, 0.0, 3.0, 2.0, 0.0] },
+  { id: "clarity", label: "Clarity", bands: [-2.0, -1.0, 0.0, 2.0, 3.0] }
+]
+
 function defaultPod() {
   return { level: LEVEL_UNKNOWN, charging: false, inEar: false, inCase: false }
+}
+
+function defaultEq() {
+  return { lowBass: 0.0, bass: 0.0, mid: 0.0, treble: 0.0, upperTreble: 0.0 }
+}
+
+function defaultGestureControl() {
+  return { left: "anc", right: "anc" }
+}
+
+function defaultAncLoop() {
+  return { active: true, aware: true, adaptive: false, off: true }
+}
+
+function defaultDeviceInfo() {
+  return {
+    fwCase: "",
+    fwLeft: "",
+    fwRight: "",
+    serialCase: "",
+    serialLeft: "",
+    serialRight: ""
+  }
 }
 
 function defaultHearingWellness() {
@@ -41,13 +73,20 @@ function defaultStatus() {
     combinedBattery: LEVEL_UNKNOWN,
     noiseMode: NOISE_UNKNOWN,
     hearingWellness: defaultHearingWellness(),
+    deviceInfo: defaultDeviceInfo(),
     settings: {
       speech_detection: false,
       ohd: false,
       multipoint: false,
       gestures: false,
       volume_eq: false,
-      volume_exposure_notifications: true
+      volume_exposure_notifications: true,
+      mono: false,
+      auto_ota: true,
+      balance: 0,
+      eq: defaultEq(),
+      gestureControl: defaultGestureControl(),
+      ancLoop: defaultAncLoop()
     }
   }
 }
@@ -55,8 +94,57 @@ function defaultStatus() {
 function noiseModeName(mode) {
   if (mode === NOISE_ANC) return "Noise Cancellation"
   if (mode === NOISE_TRANSPARENCY) return "Transparency"
+  if (mode === NOISE_ADAPTIVE) return "Adaptive Audio"
   if (mode === NOISE_OFF) return "Off"
   return "Unknown"
+}
+
+function gestureActionName(action) {
+  if (action === "anc") return "Noise Control"
+  if (action === "assistant") return "Assistant"
+  return action || "Noise Control"
+}
+
+function gestureActionShort(action) {
+  if (action === "anc") return "ANC"
+  if (action === "assistant") return "Assistant"
+  return action || "ANC"
+}
+
+function eqPresetName(eq) {
+  if (!eq) return "Balanced"
+  var vals = [eq.lowBass || 0, eq.bass || 0, eq.mid || 0, eq.treble || 0, eq.upperTreble || 0]
+  for (var i = 0; i < EQ_PRESETS.length; i++) {
+    var p = EQ_PRESETS[i]
+    var match = true
+    for (var j = 0; j < 5; j++) {
+      if (Math.abs(vals[j] - p.bands[j]) > 0.15) {
+        match = false
+        break
+      }
+    }
+    if (match) return p.label
+  }
+  return "Custom"
+}
+
+function formatEqDb(val) {
+  var v = Math.round((val || 0) * 10) / 10
+  if (v > 0) return "+" + v.toFixed(1)
+  if (v < 0) return v.toFixed(1)
+  return "0.0"
+}
+
+function formatBalance(val) {
+  var v = Math.round(val || 0)
+  if (v === 0) return "Center"
+  if (v < 0) return "L " + Math.abs(v) + "%"
+  return "R " + v + "%"
+}
+
+function ancLoopCount(loop) {
+  if (!loop) return 0
+  return (loop.active ? 1 : 0) + (loop.aware ? 1 : 0) + (loop.adaptive ? 1 : 0) + (loop.off ? 1 : 0)
 }
 
 function formatTimeAgo(timestampSecs) {
@@ -163,7 +251,39 @@ function parseStatus(raw) {
     }
 
     if (data.noise_mode) status.noiseMode = data.noise_mode
-    if (data.settings) status.settings = data.settings
+
+    if (data.settings) {
+      var s = data.settings
+      status.settings = {
+        speech_detection: s.speech_detection === true,
+        ohd: s.ohd === true,
+        multipoint: s.multipoint === true,
+        gestures: s.gestures === true,
+        volume_eq: s.volume_eq === true,
+        volume_exposure_notifications: s.volume_exposure_notifications !== false,
+        mono: s.mono === true,
+        auto_ota: s.auto_ota !== false,
+        balance: s.balance !== undefined ? s.balance : 0,
+        eq: s.eq ? {
+          lowBass: s.eq.low_bass !== undefined ? s.eq.low_bass : 0.0,
+          bass: s.eq.bass !== undefined ? s.eq.bass : 0.0,
+          mid: s.eq.mid !== undefined ? s.eq.mid : 0.0,
+          treble: s.eq.treble !== undefined ? s.eq.treble : 0.0,
+          upperTreble: s.eq.upper_treble !== undefined ? s.eq.upper_treble : 0.0
+        } : defaultEq(),
+        gestureControl: s.gesture_control ? {
+          left: s.gesture_control.left || "anc",
+          right: s.gesture_control.right || "anc"
+        } : defaultGestureControl(),
+        ancLoop: s.anc_loop ? {
+          active: s.anc_loop.active !== false,
+          aware: s.anc_loop.aware !== false,
+          adaptive: s.anc_loop.adaptive === true,
+          off: s.anc_loop.off !== false
+        } : defaultAncLoop()
+      }
+    }
+
     if (data.hearing_wellness) {
       var hw = data.hearing_wellness
       status.hearingWellness = {
@@ -176,6 +296,18 @@ function parseStatus(raw) {
         listeningSecsToday: hw.listening_secs_today || 0,
         loudSecsToday: hw.loud_secs_today || 0,
         dailyDosePercent: hw.daily_dose_percent || 0
+      }
+    }
+
+    if (data.device_info) {
+      var di = data.device_info
+      status.deviceInfo = {
+        fwCase: di.fw_case || "",
+        fwLeft: di.fw_left || "",
+        fwRight: di.fw_right || "",
+        serialCase: di.serial_case || "",
+        serialLeft: di.serial_left || "",
+        serialRight: di.serial_right || ""
       }
     }
   } catch (e) {

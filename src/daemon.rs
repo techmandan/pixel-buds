@@ -19,12 +19,18 @@ use maestro::protocol::codec::Codec;
 use maestro::protocol::types::{settings_rsp, OobeAction, RuntimeInfo, SettingsRsp};
 use maestro::protocol::utils;
 use maestro::pwrpc::client::{Client, ClientHandle};
-use maestro::service::settings::{self, AncState, SettingValue};
+use maestro::service::settings::{
+    self, AncState, AncrGestureLoop, EqBands, GestureControl, RegularActionTarget, SettingValue,
+    VolumeAsymmetry,
+};
 use maestro::service::{DosimeterService, MaestroService};
 
 use crate::media::MediaController;
 use crate::pbp::PbpClient;
-use crate::types::{BatteryInfo, PodBattery, PluginStatus, SettingsInfo};
+use crate::types::{
+    AncLoopInfo, BatteryInfo, DeviceInfo, EqInfo, GestureControlInfo, PluginStatus, PodBattery,
+    SettingsInfo,
+};
 
 const POLL_IDLE: Duration = Duration::from_millis(1000);
 const RECONNECT_DELAY: Duration = Duration::from_millis(600);
@@ -43,6 +49,21 @@ pub enum DaemonRequest {
     SetAnc { value: String },
     CycleAnc,
     SetSetting { key: String, value: bool },
+    SetEq {
+        low_bass: f32,
+        bass: f32,
+        mid: f32,
+        treble: f32,
+        upper_treble: f32,
+    },
+    SetBalance { value: i32 },
+    SetGestureControl { left: String, right: String },
+    SetAncLoop {
+        active: bool,
+        aware: bool,
+        adaptive: bool,
+        off: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -67,6 +88,30 @@ enum ControlMsg {
     SetSetting {
         key: String,
         value: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetEq {
+        low_bass: f32,
+        bass: f32,
+        mid: f32,
+        treble: f32,
+        upper_treble: f32,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetBalance {
+        value: i32,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetGestureControl {
+        left: String,
+        right: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetAncLoop {
+        active: bool,
+        aware: bool,
+        adaptive: bool,
+        off: bool,
         reply: oneshot::Sender<Result<()>>,
     },
 }
@@ -281,33 +326,84 @@ impl Daemon {
                                     })
                                     .is_ok()
                                 {
-                                    match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
-                                        Ok(Ok(Ok(()))) => DaemonResponse {
-                                            ok: true,
-                                            mode: None,
-                                            status: None,
-                                            error: None,
-                                        },
-                                        Ok(Ok(Err(e))) => DaemonResponse {
-                                            ok: false,
-                                            mode: None,
-                                            status: None,
-                                            error: Some(e.to_string()),
-                                        },
-                                        _ => DaemonResponse {
-                                            ok: false,
-                                            mode: None,
-                                            status: None,
-                                            error: Some("Timed out setting option".to_string()),
-                                        },
-                                    }
+                                    wait_unit_reply(reply_rx, "Timed out setting option").await
                                 } else {
-                                    DaemonResponse {
-                                        ok: false,
-                                        mode: None,
-                                        status: None,
-                                        error: Some("Daemon channel closed".to_string()),
-                                    }
+                                    err_response("Daemon channel closed")
+                                }
+                            }
+                            Ok(DaemonRequest::SetEq {
+                                low_bass,
+                                bass,
+                                mid,
+                                treble,
+                                upper_treble,
+                            }) => {
+                                let (reply_tx, reply_rx) = oneshot::channel();
+                                if tx
+                                    .send(ControlMsg::SetEq {
+                                        low_bass,
+                                        bass,
+                                        mid,
+                                        treble,
+                                        upper_treble,
+                                        reply: reply_tx,
+                                    })
+                                    .is_ok()
+                                {
+                                    wait_unit_reply(reply_rx, "Timed out setting equalizer").await
+                                } else {
+                                    err_response("Daemon channel closed")
+                                }
+                            }
+                            Ok(DaemonRequest::SetBalance { value }) => {
+                                let (reply_tx, reply_rx) = oneshot::channel();
+                                if tx
+                                    .send(ControlMsg::SetBalance {
+                                        value,
+                                        reply: reply_tx,
+                                    })
+                                    .is_ok()
+                                {
+                                    wait_unit_reply(reply_rx, "Timed out setting audio balance").await
+                                } else {
+                                    err_response("Daemon channel closed")
+                                }
+                            }
+                            Ok(DaemonRequest::SetGestureControl { left, right }) => {
+                                let (reply_tx, reply_rx) = oneshot::channel();
+                                if tx
+                                    .send(ControlMsg::SetGestureControl {
+                                        left,
+                                        right,
+                                        reply: reply_tx,
+                                    })
+                                    .is_ok()
+                                {
+                                    wait_unit_reply(reply_rx, "Timed out setting touch & hold").await
+                                } else {
+                                    err_response("Daemon channel closed")
+                                }
+                            }
+                            Ok(DaemonRequest::SetAncLoop {
+                                active,
+                                aware,
+                                adaptive,
+                                off,
+                            }) => {
+                                let (reply_tx, reply_rx) = oneshot::channel();
+                                if tx
+                                    .send(ControlMsg::SetAncLoop {
+                                        active,
+                                        aware,
+                                        adaptive,
+                                        off,
+                                        reply: reply_tx,
+                                    })
+                                    .is_ok()
+                                {
+                                    wait_unit_reply(reply_rx, "Timed out setting ANC cycle").await
+                                } else {
+                                    err_response("Daemon channel closed")
                                 }
                             }
                             Err(e) => DaemonResponse {
@@ -342,7 +438,11 @@ impl Daemon {
                     ControlMsg::SetAnc { reply, .. } | ControlMsg::CycleAnc { reply } => {
                         let _ = reply.send(Err(anyhow::anyhow!("Pixel Buds not connected")));
                     }
-                    ControlMsg::SetSetting { reply, .. } => {
+                    ControlMsg::SetSetting { reply, .. }
+                    | ControlMsg::SetEq { reply, .. }
+                    | ControlMsg::SetBalance { reply, .. }
+                    | ControlMsg::SetGestureControl { reply, .. }
+                    | ControlMsg::SetAncLoop { reply, .. } => {
                         let _ = reply.send(Err(anyhow::anyhow!("Pixel Buds not connected")));
                     }
                 }
@@ -418,8 +518,15 @@ impl Daemon {
                                 gestures: true,
                                 volume_eq: true,
                                 volume_exposure_notifications: true,
+                                mono: false,
+                                auto_ota: true,
+                                balance: 0,
+                                eq: EqInfo::default(),
+                                gesture_control: GestureControlInfo::default(),
+                                anc_loop: AncLoopInfo::default(),
                             },
                             hearing_wellness: self.client.resolve_hearing_wellness(now, -1),
+                            device_info: DeviceInfo::default(),
                             last_updated: now,
                         };
                         self.update_status(&shared_status, status);
@@ -501,6 +608,70 @@ impl Daemon {
                 .read_setting(settings::id::VolumeExposureNotifications)
                 .await
                 .unwrap_or(true);
+            let mono = service
+                .read_setting(settings::id::SumToMono)
+                .await
+                .unwrap_or(false);
+            let auto_ota = service
+                .read_setting(settings::id::AutoOtaEnable)
+                .await
+                .unwrap_or(true);
+            let balance = service
+                .read_setting(settings::id::VolumeAsymmetry)
+                .await
+                .map(|v| v.value())
+                .unwrap_or(0);
+            let eq = service
+                .read_setting(settings::id::CurrentUserEq)
+                .await
+                .map(|e| EqInfo {
+                    low_bass: e.low_bass(),
+                    bass: e.bass(),
+                    mid: e.mid(),
+                    treble: e.treble(),
+                    upper_treble: e.upper_treble(),
+                })
+                .unwrap_or_default();
+            let gesture_control = service
+                .read_setting(settings::id::GestureControl)
+                .await
+                .map(|g| GestureControlInfo {
+                    left: g.left.as_str().to_string(),
+                    right: g.right.as_str().to_string(),
+                })
+                .unwrap_or_default();
+            let anc_loop = service
+                .read_setting(settings::id::AncrGestureLoop)
+                .await
+                .map(|l| AncLoopInfo {
+                    active: l.active,
+                    aware: l.aware,
+                    adaptive: l.adaptive,
+                    off: l.off,
+                })
+                .unwrap_or_default();
+
+            let mut device_info = DeviceInfo::default();
+            if let Ok(sw) = service.get_software_info().await {
+                if let Some(fw) = sw.firmware {
+                    if let Some(v) = fw.case {
+                        device_info.fw_case = v.version_string;
+                    }
+                    if let Some(v) = fw.left {
+                        device_info.fw_left = v.version_string;
+                    }
+                    if let Some(v) = fw.right {
+                        device_info.fw_right = v.version_string;
+                    }
+                }
+            }
+            if let Ok(hw) = service.get_hardware_info().await {
+                if let Some(sn) = hw.serial_number {
+                    device_info.serial_case = sn.case;
+                    device_info.serial_left = sn.left;
+                    device_info.serial_right = sn.right;
+                }
+            }
 
             let mut curr_status = PluginStatus {
                 ok: true,
@@ -532,8 +703,15 @@ impl Daemon {
                     gestures,
                     volume_eq,
                     volume_exposure_notifications,
+                    mono,
+                    auto_ota,
+                    balance,
+                    eq,
+                    gesture_control,
+                    anc_loop,
                 },
                 hearing_wellness: self.client.resolve_hearing_wellness(now, -1),
+                device_info,
                 last_updated: now,
             };
 
@@ -766,8 +944,89 @@ impl Daemon {
                                         "volume_exposure_notifications" => {
                                             curr_status.settings.volume_exposure_notifications = value
                                         }
+                                        "mono" | "sum_to_mono" => curr_status.settings.mono = value,
+                                        "auto_ota" => curr_status.settings.auto_ota = value,
                                         _ => {}
                                     }
+                                    curr_status.last_updated = now_secs();
+                                    self.update_status(shared_status, curr_status.clone());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            ControlMsg::SetEq {
+                                low_bass,
+                                bass,
+                                mid,
+                                treble,
+                                upper_treble,
+                                reply,
+                            } => {
+                                let res = set_eq_on_service(
+                                    &mut service,
+                                    low_bass,
+                                    bass,
+                                    mid,
+                                    treble,
+                                    upper_treble,
+                                )
+                                .await;
+                                if res.is_ok() {
+                                    curr_status.settings.eq = EqInfo {
+                                        low_bass: low_bass.clamp(-6.0, 6.0),
+                                        bass: bass.clamp(-6.0, 6.0),
+                                        mid: mid.clamp(-6.0, 6.0),
+                                        treble: treble.clamp(-6.0, 6.0),
+                                        upper_treble: upper_treble.clamp(-6.0, 6.0),
+                                    };
+                                    curr_status.last_updated = now_secs();
+                                    self.update_status(shared_status, curr_status.clone());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            ControlMsg::SetBalance { value, reply } => {
+                                let res = set_balance_on_service(&mut service, value).await;
+                                if res.is_ok() {
+                                    curr_status.settings.balance = value.clamp(-100, 100);
+                                    curr_status.last_updated = now_secs();
+                                    self.update_status(shared_status, curr_status.clone());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            ControlMsg::SetGestureControl { left, right, reply } => {
+                                let res =
+                                    set_gesture_control_on_service(&mut service, &left, &right).await;
+                                if res.is_ok() {
+                                    curr_status.settings.gesture_control = GestureControlInfo {
+                                        left: left.to_lowercase(),
+                                        right: right.to_lowercase(),
+                                    };
+                                    curr_status.last_updated = now_secs();
+                                    self.update_status(shared_status, curr_status.clone());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            ControlMsg::SetAncLoop {
+                                active,
+                                aware,
+                                adaptive,
+                                off,
+                                reply,
+                            } => {
+                                let res = set_anc_loop_on_service(
+                                    &mut service,
+                                    active,
+                                    aware,
+                                    adaptive,
+                                    off,
+                                )
+                                .await;
+                                if res.is_ok() {
+                                    curr_status.settings.anc_loop = AncLoopInfo {
+                                        active,
+                                        aware,
+                                        adaptive,
+                                        off,
+                                    };
                                     curr_status.last_updated = now_secs();
                                     self.update_status(shared_status, curr_status.clone());
                                 }
@@ -966,6 +1225,38 @@ impl Daemon {
             SettingValue::VolumeExposureNotifications(v) => {
                 status.settings.volume_exposure_notifications = v;
             }
+            SettingValue::SumToMono(v) => {
+                status.settings.mono = v;
+            }
+            SettingValue::AutoOtaEnable(v) => {
+                status.settings.auto_ota = v;
+            }
+            SettingValue::VolumeAsymmetry(v) => {
+                status.settings.balance = v.value();
+            }
+            SettingValue::CurrentUserEq(e) => {
+                status.settings.eq = EqInfo {
+                    low_bass: e.low_bass(),
+                    bass: e.bass(),
+                    mid: e.mid(),
+                    treble: e.treble(),
+                    upper_treble: e.upper_treble(),
+                };
+            }
+            SettingValue::GestureControl(g) => {
+                status.settings.gesture_control = GestureControlInfo {
+                    left: g.left.as_str().to_string(),
+                    right: g.right.as_str().to_string(),
+                };
+            }
+            SettingValue::AncrGestureLoop(l) => {
+                status.settings.anc_loop = AncLoopInfo {
+                    active: l.active,
+                    aware: l.aware,
+                    adaptive: l.adaptive,
+                    off: l.off,
+                };
+            }
             _ => return false,
         }
 
@@ -1048,6 +1339,8 @@ async fn set_setting_on_service(service: &mut MaestroService, key: &str, val: bo
         "gestures" => SettingValue::GestureEnable(val),
         "volume_eq" => SettingValue::VolumeEqEnable(val),
         "volume_exposure_notifications" => SettingValue::VolumeExposureNotifications(val),
+        "mono" | "sum_to_mono" => SettingValue::SumToMono(val),
+        "auto_ota" => SettingValue::AutoOtaEnable(val),
         _ => bail!("Unknown setting: {}", key),
     };
     service
@@ -1055,6 +1348,103 @@ async fn set_setting_on_service(service: &mut MaestroService, key: &str, val: bo
         .await
         .map_err(|e| anyhow::anyhow!("Failed to set {}: {:?}", key, e))?;
     Ok(())
+}
+
+async fn set_eq_on_service(
+    service: &mut MaestroService,
+    low_bass: f32,
+    bass: f32,
+    mid: f32,
+    treble: f32,
+    upper_treble: f32,
+) -> Result<()> {
+    let bands = EqBands::new(low_bass, bass, mid, treble, upper_treble);
+    service
+        .write_setting(SettingValue::CurrentUserEq(bands))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to set EQ: {:?}", e))?;
+    Ok(())
+}
+
+async fn set_balance_on_service(service: &mut MaestroService, value: i32) -> Result<()> {
+    let asym = VolumeAsymmetry::from_normalized(value);
+    service
+        .write_setting(SettingValue::VolumeAsymmetry(asym))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to set balance: {:?}", e))?;
+    Ok(())
+}
+
+fn parse_gesture_target(s: &str) -> Result<RegularActionTarget> {
+    match s.trim().to_lowercase().as_str() {
+        "anc" => Ok(RegularActionTarget::AncControl),
+        "assistant" => Ok(RegularActionTarget::AssistantQuery),
+        _ => bail!("Invalid touch & hold action '{}' (expected 'anc' or 'assistant')", s),
+    }
+}
+
+async fn set_gesture_control_on_service(
+    service: &mut MaestroService,
+    left: &str,
+    right: &str,
+) -> Result<()> {
+    let gc = GestureControl {
+        left: parse_gesture_target(left)?,
+        right: parse_gesture_target(right)?,
+    };
+    service
+        .write_setting(SettingValue::GestureControl(gc))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to set gesture control: {:?}", e))?;
+    Ok(())
+}
+
+async fn set_anc_loop_on_service(
+    service: &mut MaestroService,
+    active: bool,
+    aware: bool,
+    adaptive: bool,
+    off: bool,
+) -> Result<()> {
+    let loop_cfg = AncrGestureLoop {
+        active,
+        off,
+        aware,
+        adaptive,
+    };
+    if !loop_cfg.is_valid() {
+        bail!("At least two Noise Control modes must stay enabled in the cycle");
+    }
+    service
+        .write_setting(SettingValue::AncrGestureLoop(loop_cfg))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to set ANC cycle: {:?}", e))?;
+    Ok(())
+}
+
+fn err_response(msg: &str) -> DaemonResponse {
+    DaemonResponse {
+        ok: false,
+        mode: None,
+        status: None,
+        error: Some(msg.to_string()),
+    }
+}
+
+async fn wait_unit_reply(
+    reply_rx: oneshot::Receiver<Result<()>>,
+    timeout_msg: &str,
+) -> DaemonResponse {
+    match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
+        Ok(Ok(Ok(()))) => DaemonResponse {
+            ok: true,
+            mode: None,
+            status: None,
+            error: None,
+        },
+        Ok(Ok(Err(e))) => err_response(&e.to_string()),
+        _ => err_response(timeout_msg),
+    }
 }
 
 async fn find_connected_maestro_device(adapter: &Adapter) -> Option<(Device, String, String)> {

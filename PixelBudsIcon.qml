@@ -13,39 +13,33 @@ Item {
   implicitWidth: iconSize
   implicitHeight: iconSize
 
-  Item {
-    id: scaler
-    anchors.centerIn: parent
-    width: 192
-    height: 192
-    scale: Math.min(root.width, root.height) / 192.0
-    transformOrigin: Item.Center
+  Shape {
+    id: shape
+    anchors.fill: parent
+    preferredRendererType: Shape.CurveRenderer
+    fillMode: Shape.PreserveAspectFit
+    horizontalAlignment: Shape.AlignHCenter
+    verticalAlignment: Shape.AlignVCenter
+    antialiasing: true
 
-    Shape {
-      anchors.fill: parent
-      antialiasing: true
-      layer.enabled: true
-      layer.samples: 4
-
-      // Solid filled pebble case body
-      ShapePath {
-        strokeWidth: 0
-        fillColor: root.color
-        PathSvg {
-          path: "M38 84 C38 79 42 75 47 75 L145 75 C150 75 154 79 154 84 L154 113 C154 146 128 172 96 172 C64 172 38 146 38 113 Z"
-        }
+    // Closed Pixel Buds Pro 2 pebble case lid (352x448 tight vector space)
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      PathSvg {
+        path: "M 16 146 C 8 146 5 141 7 133 C 26 54 88 0 176 0 C 264 0 326 54 345 133 C 347 141 344 146 336 146 Z"
       }
+    }
 
-      // Open arched lid and unfilled earbud domes
-      ShapePath {
-        strokeWidth: 13
-        strokeColor: root.color
-        fillColor: "transparent"
-        capStyle: ShapePath.RoundCap
-        joinStyle: ShapePath.RoundJoin
-        PathSvg {
-          path: "M46 62 C46 32 68 18 96 18 C124 18 146 32 146 62 M48 77 C46 73 45 69 45 65 C45 54 54 45 65 45 C76 45 85 54 85 65 C85 69 84 73 82 77 M110 77 C108 73 107 69 107 65 C107 54 116 45 127 45 C138 45 147 54 147 65 C147 69 146 73 144 77"
-        }
+    // Closed Pixel Buds Pro 2 pebble case body with status LED cutout
+    ShapePath {
+      strokeWidth: 0
+      strokeColor: "transparent"
+      fillColor: root.color
+      fillRule: ShapePath.OddEvenFill
+      PathSvg {
+        path: "M 12 164 L 340 164 C 348 164 352 170 352 178 C 356 304 298 448 176 448 C 54 448 -4 304 0 178 C 0 170 4 164 12 164 Z M 176 209 C 184.28 209 191 215.72 191 224 C 191 232.28 184.28 239 176 239 C 167.72 239 161 232.28 161 224 C 161 215.72 167.72 209 176 209 Z"
       }
     }
   }

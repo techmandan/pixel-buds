@@ -17,6 +17,10 @@ Panel {
   property bool findConfirmOpen: false
   property string pendingFindSide: ""
 
+  property bool eqExpanded: false
+  property bool touchExpanded: false
+  property bool deviceInfoExpanded: false
+
   readonly property bool hideWhenDisconnected: setting("hideWhenDisconnected", true) === true
   readonly property color foreground: bar ? bar.foreground : Color.foreground
   readonly property color urgent: bar ? bar.urgent : Color.urgent
@@ -31,15 +35,25 @@ Panel {
       rows.push("feat:volume_exposure_notifications")
       rows.push("mode:active")
       rows.push("mode:aware")
+      rows.push("mode:adaptive")
       rows.push("mode:off")
+      rows.push("section:eq")
+      if (eqExpanded) {
+        rows.push("feat:volume_eq")
+        rows.push("feat:mono")
+      }
       rows.push("feat:speech_detection")
       rows.push("feat:ohd")
       rows.push("feat:multipoint")
       rows.push("feat:gestures")
-      rows.push("feat:volume_eq")
+      rows.push("section:touch")
       rows.push("find:left")
       rows.push("find:right")
       rows.push("find:both")
+      rows.push("section:info")
+      if (deviceInfoExpanded) {
+        rows.push("feat:auto_ota")
+      }
     }
     return rows
   }
@@ -65,6 +79,12 @@ Panel {
       service.toggleSetting(cursorRow.substring(5))
     } else if (cursorRow.indexOf("find:") === 0) {
       requestFind(cursorRow.substring(5))
+    } else if (cursorRow === "section:eq") {
+      eqExpanded = !eqExpanded
+    } else if (cursorRow === "section:touch") {
+      touchExpanded = !touchExpanded
+    } else if (cursorRow === "section:info") {
+      deviceInfoExpanded = !deviceInfoExpanded
     }
   }
 
@@ -92,7 +112,7 @@ Panel {
     Qt.callLater(function () { keyCatcher.forceActiveFocus() })
   }
 
-  visible: !hideWhenDisconnected || service.connected
+  visible: !hideWhenDisconnected || service.connected || service.installing
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -120,17 +140,14 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     iconComponent: Component {
-      Item {
-        anchors.fill: parent
-        PixelBudsIcon {
-          anchors.centerIn: parent
-          iconSize: Style.space(16)
-          color: root.barIconColor
-          opacity: service.connected ? 1.0 : 0.45
-        }
+      PixelBudsIcon {
+        iconSize: Style.bar.iconSize
+        color: root.barIconColor
+        opacity: service.connected ? 1.0 : 0.45
       }
     }
     tooltipText: {
+      if (service.installing) return "Pixel Buds Pro 2 (Installing bridge…)"
       if (!service.connected) return "Pixel Buds Pro 2 (Disconnected)"
       var parts = [service.deviceName, " ("]
       if (service.leftPod.level >= 0) parts.push(service.leftPod.level + "% · ")
@@ -158,7 +175,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(380))
+    contentWidth: panel.fittedContentWidth(Style.space(388))
     contentHeight: panel.fittedContentHeight(column.implicitHeight + Style.space(24), Style.space(780))
 
     PanelKeyCatcher {
@@ -184,6 +201,7 @@ Panel {
         else if (!service.hasDevice) return
         else if (key === "n") service.setNoiseMode(Model.NOISE_ANC)
         else if (key === "t") service.setNoiseMode(Model.NOISE_TRANSPARENCY)
+        else if (key === "a") service.setNoiseMode(Model.NOISE_ADAPTIVE)
         else if (key === "o") service.setNoiseMode(Model.NOISE_OFF)
         else if (key === "f") {
           if (service.finding) service.stopFind()
@@ -210,7 +228,9 @@ Panel {
           PanelHero {
             width: parent.width
             title: service.connected ? service.deviceName : "Pixel Buds Pro 2"
-            meta: service.connected ? Model.noiseModeName(service.noiseMode) : "Disconnected"
+            meta: service.installing
+              ? "Installing bridge…"
+              : (service.connected ? Model.noiseModeName(service.noiseMode) : "Disconnected")
             detail: service.connected && service.leftPod.level >= 0 ? service.leftPod.level + "%" : ""
             foreground: root.foreground
             fontFamily: root.fontFamily
@@ -229,7 +249,8 @@ Panel {
           }
 
           Text {
-            visible: service.actionStatus !== "" || (service.lastError !== "" && service.daemonReachable)
+            textFormat: Text.PlainText
+            visible: service.actionStatus !== "" || service.lastError !== ""
             width: parent.width
             text: service.actionStatus !== "" ? service.actionStatus : service.lastError
             color: root.urgent
@@ -425,9 +446,197 @@ Panel {
               }
               ModeRow {
                 width: parent.width
+                mode: Model.NOISE_ADAPTIVE
+                label: "Adaptive Audio"
+                shortcut: "A"
+              }
+              ModeRow {
+                width: parent.width
                 mode: Model.NOISE_OFF
                 label: "Off"
                 shortcut: "O"
+              }
+            }
+          }
+
+          PanelSeparator {
+            visible: service.hasDevice
+            foreground: root.foreground
+          }
+
+          // Equalizer & Sound section (collapsible)
+          Column {
+            visible: service.hasDevice
+            width: parent.width
+            spacing: Style.space(8)
+
+            CollapsibleHeader {
+              width: parent.width
+              sectionKey: "section:eq"
+              title: "SOUND & EQUALIZER"
+              summary: {
+                var p = Model.eqPresetName(service.eq)
+                var bal = service.balance !== 0 ? (" · " + Model.formatBalance(service.balance)) : ""
+                return p + bal
+              }
+              expanded: root.eqExpanded
+              onToggled: root.eqExpanded = !root.eqExpanded
+            }
+
+            Column {
+              visible: root.eqExpanded
+              width: parent.width
+              spacing: Style.space(10)
+
+              // EQ Preset Chips
+              Flow {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Repeater {
+                  model: Model.EQ_PRESETS
+                  delegate: ChipButton {
+                    required property var modelData
+                    label: modelData.label
+                    active: Model.eqPresetName(service.eq) === modelData.label
+                    onClicked: service.setEq(
+                      modelData.bands[0],
+                      modelData.bands[1],
+                      modelData.bands[2],
+                      modelData.bands[3],
+                      modelData.bands[4]
+                    )
+                  }
+                }
+              }
+
+              // 5-Band EQ Sliders
+              Column {
+                width: parent.width
+                spacing: Style.space(4)
+
+                EqBandRow {
+                  width: parent.width
+                  label: "Low Bass"
+                  bandKey: "lowBass"
+                  value: service.eq ? (service.eq.lowBass || 0) : 0
+                }
+                EqBandRow {
+                  width: parent.width
+                  label: "Bass"
+                  bandKey: "bass"
+                  value: service.eq ? (service.eq.bass || 0) : 0
+                }
+                EqBandRow {
+                  width: parent.width
+                  label: "Mid"
+                  bandKey: "mid"
+                  value: service.eq ? (service.eq.mid || 0) : 0
+                }
+                EqBandRow {
+                  width: parent.width
+                  label: "Treble"
+                  bandKey: "treble"
+                  value: service.eq ? (service.eq.treble || 0) : 0
+                }
+                EqBandRow {
+                  width: parent.width
+                  label: "Upper Treble"
+                  bandKey: "upperTreble"
+                  value: service.eq ? (service.eq.upperTreble || 0) : 0
+                }
+              }
+
+              // Left / Right Audio Balance
+              Column {
+                width: parent.width
+                spacing: Style.space(2)
+
+                RowLayout {
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  Text {
+                    text: "Audio Balance"
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    Layout.fillWidth: true
+                  }
+
+                  Text {
+                    text: Model.formatBalance(service.balance)
+                    color: service.balance === 0 ? root.dim : Color.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: service.balance !== 0
+                  }
+
+                  Text {
+                    visible: service.balance !== 0
+                    text: "Reset"
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.underline: true
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: service.setBalance(0)
+                    }
+                  }
+                }
+
+                RowLayout {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  Text {
+                    text: "L"
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  PanelSlider {
+                    Layout.fillWidth: true
+                    bar: root.bar
+                    minimum: -100
+                    maximum: 100
+                    step: 5
+                    integer: true
+                    tickCount: 3
+                    value: service.balance
+                    onReleased: function (val) {
+                      service.setBalance(val)
+                    }
+                  }
+
+                  Text {
+                    text: "R"
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                }
+              }
+
+              FeatureRow {
+                width: parent.width
+                key: "volume_eq"
+                title: "Volume EQ"
+                subtitle: "Dynamically adjust frequencies at low volume"
+                checked: service.volumeEq
+              }
+
+              FeatureRow {
+                width: parent.width
+                key: "mono"
+                title: "Mono Audio"
+                subtitle: "Combine left and right channels into both earbuds"
+                checked: service.mono
               }
             }
           }
@@ -481,16 +690,92 @@ Panel {
                 width: parent.width
                 key: "gestures"
                 title: "Touch Gestures"
-                subtitle: "Tap and hold controls on earbuds"
+                subtitle: "Tap, swipe, and hold controls on earbuds"
                 checked: service.gestures
               }
+            }
+          }
 
-              FeatureRow {
+          PanelSeparator {
+            visible: service.hasDevice
+            foreground: root.foreground
+          }
+
+          // Touch & Hold Controls section (collapsible)
+          Column {
+            visible: service.hasDevice
+            width: parent.width
+            spacing: Style.space(8)
+
+            CollapsibleHeader {
+              width: parent.width
+              sectionKey: "section:touch"
+              title: "TOUCH & HOLD CONTROLS"
+              summary: "L: " + Model.gestureActionShort(service.gestureControl ? service.gestureControl.left : "anc")
+                + " · R: " + Model.gestureActionShort(service.gestureControl ? service.gestureControl.right : "anc")
+              expanded: root.touchExpanded
+              onToggled: root.touchExpanded = !root.touchExpanded
+            }
+
+            Column {
+              visible: root.touchExpanded
+              width: parent.width
+              spacing: Style.space(10)
+
+              GestureBudRow {
                 width: parent.width
-                key: "volume_eq"
-                title: "Volume EQ"
-                subtitle: "Dynamically adjust frequencies at low volume"
-                checked: service.volumeEq
+                label: "Left Bud Hold"
+                currentAction: service.gestureControl ? service.gestureControl.left : "anc"
+                onSelected: function (act) {
+                  service.setGestureControl(act, service.gestureControl ? service.gestureControl.right : "anc")
+                }
+              }
+
+              GestureBudRow {
+                width: parent.width
+                label: "Right Bud Hold"
+                currentAction: service.gestureControl ? service.gestureControl.right : "anc"
+                onSelected: function (act) {
+                  service.setGestureControl(service.gestureControl ? service.gestureControl.left : "anc", act)
+                }
+              }
+
+              Column {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Text {
+                  text: "Noise Control Cycle (min 2 modes)"
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Flow {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  ChipButton {
+                    label: "ANC"
+                    active: service.ancLoop ? service.ancLoop.active === true : true
+                    onClicked: service.toggleAncLoopMode("active")
+                  }
+                  ChipButton {
+                    label: "Transparency"
+                    active: service.ancLoop ? service.ancLoop.aware === true : true
+                    onClicked: service.toggleAncLoopMode("aware")
+                  }
+                  ChipButton {
+                    label: "Adaptive"
+                    active: service.ancLoop ? service.ancLoop.adaptive === true : false
+                    onClicked: service.toggleAncLoopMode("adaptive")
+                  }
+                  ChipButton {
+                    label: "Off"
+                    active: service.ancLoop ? service.ancLoop.off === true : true
+                    onClicked: service.toggleAncLoopMode("off")
+                  }
+                }
               }
             }
           }
@@ -540,6 +825,87 @@ Panel {
             }
           }
 
+          PanelSeparator {
+            visible: service.hasDevice
+            foreground: root.foreground
+          }
+
+          // Device Info section (collapsible)
+          Column {
+            visible: service.hasDevice
+            width: parent.width
+            spacing: Style.space(8)
+
+            CollapsibleHeader {
+              width: parent.width
+              sectionKey: "section:info"
+              title: "DEVICE INFO"
+              summary: {
+                var di = service.deviceInfo
+                if (di && di.fwLeft) return "FW " + di.fwLeft
+                if (di && di.fwRight) return "FW " + di.fwRight
+                if (di && di.fwCase) return "FW " + di.fwCase
+                return service.mac || ""
+              }
+              expanded: root.deviceInfoExpanded
+              onToggled: root.deviceInfoExpanded = !root.deviceInfoExpanded
+            }
+
+            Column {
+              visible: root.deviceInfoExpanded
+              width: parent.width
+              spacing: Style.space(6)
+
+              InfoRow {
+                width: parent.width
+                label: "Left Firmware"
+                value: (service.deviceInfo && service.deviceInfo.fwLeft) || "Unavailable"
+              }
+              InfoRow {
+                width: parent.width
+                label: "Right Firmware"
+                value: (service.deviceInfo && service.deviceInfo.fwRight) || "Unavailable"
+              }
+              InfoRow {
+                width: parent.width
+                label: "Case Firmware"
+                value: (service.deviceInfo && service.deviceInfo.fwCase) || "Unavailable"
+              }
+              InfoRow {
+                width: parent.width
+                visible: !!(service.deviceInfo && service.deviceInfo.serialLeft)
+                label: "Left Serial"
+                value: (service.deviceInfo && service.deviceInfo.serialLeft) || ""
+              }
+              InfoRow {
+                width: parent.width
+                visible: !!(service.deviceInfo && service.deviceInfo.serialRight)
+                label: "Right Serial"
+                value: (service.deviceInfo && service.deviceInfo.serialRight) || ""
+              }
+              InfoRow {
+                width: parent.width
+                visible: !!(service.deviceInfo && service.deviceInfo.serialCase)
+                label: "Case Serial"
+                value: (service.deviceInfo && service.deviceInfo.serialCase) || ""
+              }
+              InfoRow {
+                width: parent.width
+                visible: service.mac !== ""
+                label: "Bluetooth MAC"
+                value: service.mac
+              }
+
+              FeatureRow {
+                width: parent.width
+                key: "auto_ota"
+                title: "Auto Firmware Updates"
+                subtitle: "Allow automatic updates when earbuds are idle"
+                checked: service.autoOta
+              }
+            }
+          }
+
           Item {
             width: parent.width
             height: Style.space(14)
@@ -561,6 +927,200 @@ Panel {
   }
 
   // --- Reusable Component Definitions ---
+
+  component CollapsibleHeader: Item {
+    id: collHeader
+    property string sectionKey: ""
+    property string title: ""
+    property string summary: ""
+    property bool expanded: false
+    signal toggled()
+
+    implicitHeight: Style.space(28)
+    readonly property bool hovered: rowHasCursor(sectionKey) || headerMouse.containsMouse
+
+    Rectangle {
+      anchors.fill: parent
+      radius: Style.cornerRadius
+      color: collHeader.hovered ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08) : "transparent"
+    }
+
+    RowLayout {
+      anchors.fill: parent
+      anchors.leftMargin: Style.space(4)
+      anchors.rightMargin: Style.space(6)
+      spacing: Style.space(8)
+
+      Text {
+        text: collHeader.title
+        color: root.foreground
+        opacity: 0.72
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        font.letterSpacing: 1.1
+      }
+
+      Item { Layout.fillWidth: true }
+
+      Text {
+        visible: collHeader.summary !== ""
+        text: collHeader.summary
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+        Layout.maximumWidth: Style.space(150)
+      }
+
+      Text {
+        text: collHeader.expanded ? "▾" : "▸"
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+    }
+
+    MouseArea {
+      id: headerMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: collHeader.toggled()
+    }
+  }
+
+  component ChipButton: Rectangle {
+    id: chip
+    property string label: ""
+    property bool active: false
+    signal clicked()
+
+    implicitWidth: chipText.implicitWidth + Style.space(16)
+    implicitHeight: Style.space(26)
+    radius: Style.cornerRadius
+    color: active
+      ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+      : (chipMouse.containsMouse ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05))
+    border.width: 1
+    border.color: active
+      ? Color.accent
+      : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.15)
+
+    Text {
+      id: chipText
+      anchors.centerIn: parent
+      text: chip.label
+      color: chip.active ? Color.accent : root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.bold: chip.active
+    }
+
+    MouseArea {
+      id: chipMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: chip.clicked()
+    }
+  }
+
+  component EqBandRow: RowLayout {
+    id: eqRow
+    property string label: ""
+    property string bandKey: ""
+    property real value: 0.0
+    spacing: Style.space(8)
+
+    Text {
+      text: eqRow.label
+      color: root.foreground
+      opacity: 0.8
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      Layout.preferredWidth: Style.space(76)
+    }
+
+    PanelSlider {
+      id: eqSlider
+      Layout.fillWidth: true
+      bar: root.bar
+      minimum: -6.0
+      maximum: 6.0
+      step: 0.5
+      tickCount: 3
+      value: eqRow.value
+      onReleased: function (val) {
+        service.setEqBand(eqRow.bandKey, val)
+      }
+    }
+
+    Text {
+      text: Model.formatEqDb(eqSlider.dragging ? eqSlider.liveValue : eqRow.value)
+      color: Math.abs(eqRow.value) > 0.05 ? Color.accent : root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignRight
+      Layout.preferredWidth: Style.space(34)
+    }
+  }
+
+  component GestureBudRow: RowLayout {
+    id: gestRow
+    property string label: ""
+    property string currentAction: "anc"
+    signal selected(string action)
+    spacing: Style.space(8)
+
+    Text {
+      text: gestRow.label
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      Layout.fillWidth: true
+    }
+
+    Row {
+      spacing: Style.space(6)
+      ChipButton {
+        label: "Noise Control"
+        active: gestRow.currentAction === "anc"
+        onClicked: gestRow.selected("anc")
+      }
+      ChipButton {
+        label: "Assistant"
+        active: gestRow.currentAction === "assistant"
+        onClicked: gestRow.selected("assistant")
+      }
+    }
+  }
+
+  component InfoRow: RowLayout {
+    id: infoRow
+    property string label: ""
+    property string value: ""
+    spacing: Style.space(8)
+
+    Text {
+      text: infoRow.label
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      Layout.fillWidth: true
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      text: infoRow.value
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignRight
+      elide: Text.ElideMiddle
+      Layout.maximumWidth: Style.space(180)
+    }
+  }
 
   component PodRow: Item {
     id: podRow

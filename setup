@@ -1,16 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="${HOME}/.cargo/bin:${HOME}/.local/bin:${PATH}"
+
 root="$(cd "$(dirname "$0")" && pwd)"
+bin_path="$root/bin/pixel-buds"
+service_dst="${HOME}/.config/systemd/user/pixel-buds.service"
+ensure_mode=0
+
+if [[ "${1:-}" == "--ensure" ]]; then
+  ensure_mode=1
+fi
+
+expected_version=""
+if command -v jq >/dev/null 2>&1 && [[ -f "$root/manifest.json" ]]; then
+  expected_version="$(jq -r '.version // empty' "$root/manifest.json" 2>/dev/null || true)"
+fi
+
+is_up_to_date() {
+  [[ -x "$bin_path" ]] || return 1
+  [[ -f "$service_dst" ]] || return 1
+  systemctl --user is-active --quiet pixel-buds.service || return 1
+
+  if [[ -n "$expected_version" ]]; then
+    local installed_version
+    installed_version="$("$bin_path" --version 2>/dev/null | awk '{print $2}' || true)"
+    [[ "$installed_version" == "$expected_version" ]] || return 1
+  fi
+
+  return 0
+}
+
+if (( ensure_mode )) && is_up_to_date; then
+  exit 0
+fi
+
+# Prevent concurrent builds if QML reloads during compilation
+lock_dir="${XDG_RUNTIME_DIR:-/tmp}/pixel-buds-setup.lock"
+if ! mkdir "$lock_dir" 2>/dev/null; then
+  # Another setup is already running; wait briefly for it to finish
+  for _ in $(seq 1 120); do
+    [[ -d "$lock_dir" ]] || break
+    sleep 0.5
+  done
+  exit 0
+fi
+trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo not found. Install the Rust toolchain (e.g. 'pacman -S rust') to build the Pixel Buds bridge." >&2
+  exit 1
+fi
 
 # Build release binary and place in bin/
 cargo build --release --manifest-path "$root/Cargo.toml"
 mkdir -p "$root/bin"
-install -Dm755 "$root/target/release/pixel-buds" "$root/bin/pixel-buds"
-chmod +x "$root/bin/pixel-buds" "$root/setup"
+install -Dm755 "$root/target/release/pixel-buds" "$bin_path"
+chmod +x "$bin_path" "$root/setup"
 
-install -Dm644 "$root/systemd/pixel-buds.service" \
-  "${HOME}/.config/systemd/user/pixel-buds.service"
+install -Dm644 "$root/systemd/pixel-buds.service" "$service_dst"
 
 systemctl --user daemon-reload
 systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
@@ -18,9 +66,11 @@ systemctl --user enable pixel-buds.service
 systemctl --user restart pixel-buds.service
 
 # Populate initial status
-"$root/bin/pixel-buds" poll >/dev/null 2>&1 || true
+"$bin_path" poll >/dev/null 2>&1 || true
 
-# Rescan shell plugins
-omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+# Rescan shell plugins when run manually
+if (( ! ensure_mode )); then
+  omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+fi
 
 echo "Pixel Buds Pro 2 Rust plugin setup complete and service running."

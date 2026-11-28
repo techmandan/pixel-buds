@@ -59,6 +59,59 @@ impl Default for BatteryInfo {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EqInfo {
+    pub low_bass: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    pub upper_treble: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GestureControlInfo {
+    pub left: String,
+    pub right: String,
+}
+
+impl Default for GestureControlInfo {
+    fn default() -> Self {
+        Self {
+            left: "anc".to_string(),
+            right: "anc".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AncLoopInfo {
+    pub active: bool,
+    pub aware: bool,
+    pub adaptive: bool,
+    pub off: bool,
+}
+
+impl Default for AncLoopInfo {
+    fn default() -> Self {
+        Self {
+            active: true,
+            aware: true,
+            adaptive: false,
+            off: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceInfo {
+    pub fw_case: String,
+    pub fw_left: String,
+    pub fw_right: String,
+    pub serial_case: String,
+    pub serial_left: String,
+    pub serial_right: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsInfo {
     pub speech_detection: bool,
@@ -68,6 +121,18 @@ pub struct SettingsInfo {
     pub volume_eq: bool,
     #[serde(default = "default_true")]
     pub volume_exposure_notifications: bool,
+    #[serde(default)]
+    pub mono: bool,
+    #[serde(default = "default_true")]
+    pub auto_ota: bool,
+    #[serde(default)]
+    pub balance: i32,
+    #[serde(default)]
+    pub eq: EqInfo,
+    #[serde(default)]
+    pub gesture_control: GestureControlInfo,
+    #[serde(default)]
+    pub anc_loop: AncLoopInfo,
 }
 
 fn default_true() -> bool {
@@ -83,6 +148,12 @@ impl Default for SettingsInfo {
             gestures: false,
             volume_eq: false,
             volume_exposure_notifications: true,
+            mono: false,
+            auto_ota: true,
+            balance: 0,
+            eq: EqInfo::default(),
+            gesture_control: GestureControlInfo::default(),
+            anc_loop: AncLoopInfo::default(),
         }
     }
 }
@@ -151,6 +222,8 @@ pub struct PluginStatus {
     pub settings: SettingsInfo,
     #[serde(default)]
     pub hearing_wellness: HearingWellness,
+    #[serde(default)]
+    pub device_info: DeviceInfo,
     pub last_updated: u64,
 }
 

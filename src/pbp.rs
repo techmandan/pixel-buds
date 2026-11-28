@@ -7,8 +7,8 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use crate::lock::FileLock;
 use crate::types::{
-    BatteryInfo, CaseBattery, CaseCache, HearingWellness, HearingWellnessCache, PodBattery,
-    SettingsInfo,
+    AncLoopInfo, BatteryInfo, CaseBattery, CaseCache, DeviceInfo, EqInfo, GestureControlInfo,
+    HearingWellness, HearingWellnessCache, PodBattery, SettingsInfo,
 };
 
 pub fn ensure_private_state_dir(state_dir: &Path) {
@@ -471,6 +471,12 @@ impl PbpClient {
                 gestures: true,
                 volume_eq: true,
                 volume_exposure_notifications: true,
+                mono: false,
+                auto_ota: true,
+                balance: 0,
+                eq: EqInfo::default(),
+                gesture_control: GestureControlInfo::default(),
+                anc_loop: AncLoopInfo::default(),
             });
 
             (batt, "active".to_string(), sets)
@@ -496,6 +502,8 @@ impl PbpClient {
                 let (gest, _) = self.run_locked(&["get", "gestures"]).unwrap_or_default();
                 let (veq, _) = self.run_locked(&["get", "volume-eq"]).unwrap_or_default();
                 let (ven, _) = self.run_locked(&["get", "volume-exposure-notifications"]).unwrap_or_default();
+                let (mono, _) = self.run_locked(&["get", "mono"]).unwrap_or_default();
+                let (ota, _) = self.run_locked(&["get", "auto-ota"]).unwrap_or_default();
 
                 SettingsInfo {
                     speech_detection: speech.trim() == "true",
@@ -504,6 +512,12 @@ impl PbpClient {
                     gestures: gest.trim() == "true",
                     volume_eq: veq.trim() == "true",
                     volume_exposure_notifications: ven.trim() != "false",
+                    mono: mono.trim() == "true",
+                    auto_ota: ota.trim() != "false",
+                    balance: 0,
+                    eq: EqInfo::default(),
+                    gesture_control: GestureControlInfo::default(),
+                    anc_loop: AncLoopInfo::default(),
                 }
             };
 
@@ -525,6 +539,7 @@ impl PbpClient {
             noise_mode,
             settings,
             hearing_wellness: self.resolve_hearing_wellness(now, -1),
+            device_info: DeviceInfo::default(),
             last_updated: now,
         })
     }
@@ -552,13 +567,14 @@ impl PbpClient {
             noise_mode: "off".to_string(),
             settings: SettingsInfo::default(),
             hearing_wellness: self.resolve_hearing_wellness(now, -1),
+            device_info: DeviceInfo::default(),
             last_updated: now,
         }
     }
 
     pub fn set_anc(&self, mode: &str) -> Result<()> {
         let mode = mode.to_lowercase();
-        if mode != "active" && mode != "aware" && mode != "off" {
+        if mode != "active" && mode != "aware" && mode != "off" && mode != "adaptive" {
             bail!("Invalid ANC mode: {}", mode);
         }
         let (out, rc) = self.run_locked(&["set", "anc", &mode])?;
@@ -587,6 +603,8 @@ impl PbpClient {
             "volume_exposure_notifications" | "volume-exposure-notifications" => {
                 "volume-exposure-notifications"
             }
+            "mono" | "sum_to_mono" | "sum-to-mono" => "mono",
+            "auto_ota" | "auto-ota" => "auto-ota",
             _ => bail!("Unknown setting: {}", key),
         };
 
@@ -594,6 +612,57 @@ impl PbpClient {
         let (out, rc) = self.run_locked(&["set", pbp_key, val_str])?;
         if rc != 0 {
             bail!("Failed to set {}: {}", pbp_key, out);
+        }
+        Ok(())
+    }
+
+    pub fn set_eq(&self, low_bass: f32, bass: f32, mid: f32, treble: f32, upper_treble: f32) -> Result<()> {
+        let args = [
+            "set",
+            "eq",
+            &format!("{:.1}", low_bass.clamp(-6.0, 6.0)),
+            &format!("{:.1}", bass.clamp(-6.0, 6.0)),
+            &format!("{:.1}", mid.clamp(-6.0, 6.0)),
+            &format!("{:.1}", treble.clamp(-6.0, 6.0)),
+            &format!("{:.1}", upper_treble.clamp(-6.0, 6.0)),
+        ];
+        let (out, rc) = self.run_locked(&args)?;
+        if rc != 0 {
+            bail!("Failed to set EQ: {}", out);
+        }
+        Ok(())
+    }
+
+    pub fn set_balance(&self, value: i32) -> Result<()> {
+        let clamped = value.clamp(-100, 100);
+        let val_str = clamped.to_string();
+        let (out, rc) = self.run_locked(&["set", "balance", &val_str])?;
+        if rc != 0 {
+            bail!("Failed to set balance: {}", out);
+        }
+        Ok(())
+    }
+
+    pub fn set_gesture_control(&self, left: &str, right: &str) -> Result<()> {
+        let (out, rc) = self.run_locked(&["set", "gesture-control", left, right])?;
+        if rc != 0 {
+            bail!("Failed to set gesture control: {}", out);
+        }
+        Ok(())
+    }
+
+    pub fn set_anc_loop(&self, active: bool, aware: bool, adaptive: bool, off: bool) -> Result<()> {
+        let count = active as u8 + aware as u8 + adaptive as u8 + off as u8;
+        if count < 2 {
+            bail!("At least two Noise Control modes must stay enabled in the cycle");
+        }
+        let off_s = if off { "true" } else { "false" };
+        let active_s = if active { "true" } else { "false" };
+        let aware_s = if aware { "true" } else { "false" };
+        let adaptive_s = if adaptive { "true" } else { "false" };
+        let (out, rc) = self.run_locked(&["set", "anc-gesture-loop", off_s, active_s, aware_s, adaptive_s])?;
+        if rc != 0 {
+            bail!("Failed to set ANC cycle loop: {}", out);
         }
         Ok(())
     }

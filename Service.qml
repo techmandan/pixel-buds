@@ -26,12 +26,20 @@ Item {
   property bool gestures: false
   property bool volumeEq: false
   property bool volumeExposureNotifications: true
+  property bool mono: false
+  property bool autoOta: true
+  property int balance: 0
+  property var eq: Model.defaultEq()
+  property var gestureControl: Model.defaultGestureControl()
+  property var ancLoop: Model.defaultAncLoop()
   property var hearingWellness: Model.defaultHearingWellness()
+  property var deviceInfo: Model.defaultDeviceInfo()
 
   property string lastError: ""
   property string actionStatus: ""
   property string findingSide: ""
   property bool bootstrapped: false
+  property bool installing: false
 
   readonly property bool hasDevice: connected
   readonly property bool finding: findingSide !== ""
@@ -90,6 +98,7 @@ Item {
 
     noiseMode = status.noiseMode
     hearingWellness = status.hearingWellness || Model.defaultHearingWellness()
+    deviceInfo = status.deviceInfo || Model.defaultDeviceInfo()
 
     if (status.settings) {
       speechDetection = status.settings.speech_detection === true
@@ -98,7 +107,24 @@ Item {
       gestures = status.settings.gestures === true
       volumeEq = status.settings.volume_eq === true
       volumeExposureNotifications = status.settings.volume_exposure_notifications !== false
+      mono = status.settings.mono === true
+      autoOta = status.settings.auto_ota !== false
+      balance = status.settings.balance !== undefined ? status.settings.balance : 0
+      eq = status.settings.eq || Model.defaultEq()
+      gestureControl = status.settings.gestureControl || Model.defaultGestureControl()
+      ancLoop = status.settings.ancLoop || Model.defaultAncLoop()
     }
+  }
+
+  Component.onCompleted: {
+    ensureInstalled()
+  }
+
+  function ensureInstalled() {
+    if (bootstrapProcess.running) return
+    bootstrapped = true
+    installIndicatorTimer.restart()
+    bootstrapProcess.running = true
   }
 
   function stateGone() {
@@ -106,8 +132,7 @@ Item {
     connected = false
     lastError = ""
     if (!bootstrapped && !bootstrapProcess.running) {
-      bootstrapped = true
-      bootstrapProcess.running = true
+      ensureInstalled()
     }
   }
 
@@ -118,9 +143,6 @@ Item {
   }
 
   function cycleNoiseMode() {
-    if (noiseMode === Model.NOISE_ANC) noiseMode = Model.NOISE_TRANSPARENCY
-    else if (noiseMode === Model.NOISE_TRANSPARENCY) noiseMode = Model.NOISE_OFF
-    else noiseMode = Model.NOISE_ANC
     _sendCmd(["cycle-anc"])
   }
 
@@ -132,6 +154,8 @@ Item {
     else if (key === "gestures") curVal = gestures
     else if (key === "volume_eq") curVal = volumeEq
     else if (key === "volume_exposure_notifications") curVal = volumeExposureNotifications
+    else if (key === "mono") curVal = mono
+    else if (key === "auto_ota") curVal = autoOta
 
     var newVal = !curVal
     if (key === "speech_detection") speechDetection = newVal
@@ -140,8 +164,79 @@ Item {
     else if (key === "gestures") gestures = newVal
     else if (key === "volume_eq") volumeEq = newVal
     else if (key === "volume_exposure_notifications") volumeExposureNotifications = newVal
+    else if (key === "mono") mono = newVal
+    else if (key === "auto_ota") autoOta = newVal
 
     _sendCmd(["set", key, newVal ? "true" : "false"])
+  }
+
+  function setEq(lowBass, bass, mid, treble, upperTreble) {
+    var clamp = function(v) { return Math.max(-6.0, Math.min(6.0, Math.round(v * 2) / 2)) }
+    var next = {
+      lowBass: clamp(lowBass),
+      bass: clamp(bass),
+      mid: clamp(mid),
+      treble: clamp(treble),
+      upperTreble: clamp(upperTreble)
+    }
+    eq = next
+    _sendCmd([
+      "set-eq",
+      next.lowBass.toFixed(1),
+      next.bass.toFixed(1),
+      next.mid.toFixed(1),
+      next.treble.toFixed(1),
+      next.upperTreble.toFixed(1)
+    ])
+  }
+
+  function setEqBand(bandKey, value) {
+    var cur = eq || Model.defaultEq()
+    var next = {
+      lowBass: cur.lowBass || 0,
+      bass: cur.bass || 0,
+      mid: cur.mid || 0,
+      treble: cur.treble || 0,
+      upperTreble: cur.upperTreble || 0
+    }
+    next[bandKey] = value
+    setEq(next.lowBass, next.bass, next.mid, next.treble, next.upperTreble)
+  }
+
+  function setBalance(val) {
+    var clamped = Math.max(-100, Math.min(100, Math.round(val)))
+    balance = clamped
+    _sendCmd(["set-balance", String(clamped)])
+  }
+
+  function setGestureControl(leftAction, rightAction) {
+    var next = { left: leftAction, right: rightAction }
+    gestureControl = next
+    _sendCmd(["set-gesture-control", leftAction, rightAction])
+  }
+
+  function toggleAncLoopMode(modeKey) {
+    var cur = ancLoop || Model.defaultAncLoop()
+    var next = {
+      active: cur.active === true,
+      aware: cur.aware === true,
+      adaptive: cur.adaptive === true,
+      off: cur.off === true
+    }
+    next[modeKey] = !next[modeKey]
+    if (Model.ancLoopCount(next) < 2) {
+      actionStatus = "Keep at least two Noise Control modes in the cycle"
+      actionStatusTimer.restart()
+      return
+    }
+    ancLoop = next
+    _sendCmd([
+      "set-anc-loop",
+      next.active ? "true" : "false",
+      next.aware ? "true" : "false",
+      next.adaptive ? "true" : "false",
+      next.off ? "true" : "false"
+    ])
   }
 
   function find(side) {
@@ -229,11 +324,28 @@ Item {
     }
   }
 
+  Timer {
+    id: installIndicatorTimer
+    interval: 400
+    repeat: false
+    onTriggered: {
+      if (bootstrapProcess.running) root.installing = true
+    }
+  }
+
   Process {
     id: bootstrapProcess
     running: false
-    command: [root.pluginDir + "/setup"]
+    command: [root.pluginDir + "/setup", "--ensure"]
+    stderr: StdioCollector { id: bootstrapErr; waitForEnd: true }
     onExited: function (exitCode) {
+      installIndicatorTimer.stop()
+      root.installing = false
+      if (exitCode !== 0) {
+        root.lastError = Model.elideError(bootstrapErr.text || "Automatic setup failed")
+      } else {
+        root.lastError = ""
+      }
       stateFile.reload()
     }
   }
