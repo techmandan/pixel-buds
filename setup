@@ -17,10 +17,9 @@ if command -v jq >/dev/null 2>&1 && [[ -f "$root/manifest.json" ]]; then
   expected_version="$(jq -r '.version // empty' "$root/manifest.json" 2>/dev/null || true)"
 fi
 
-is_up_to_date() {
+is_installed_and_current() {
   [[ -x "$bin_path" ]] || return 1
   [[ -f "$service_dst" ]] || return 1
-  systemctl --user is-active --quiet pixel-buds.service || return 1
 
   if [[ -n "$expected_version" ]]; then
     local installed_version
@@ -31,14 +30,16 @@ is_up_to_date() {
   return 0
 }
 
-if (( ensure_mode )) && is_up_to_date; then
+# In --ensure mode, if the binary matches the manifest version and the service
+# unit is already installed, do not touch the service state (respecting users
+# who intentionally stopped or disabled pixel-buds.service).
+if (( ensure_mode )) && is_installed_and_current; then
   exit 0
 fi
 
 # Prevent concurrent builds if QML reloads during compilation
 lock_dir="${XDG_RUNTIME_DIR:-/tmp}/pixel-buds-setup.lock"
 if ! mkdir "$lock_dir" 2>/dev/null; then
-  # Another setup is already running; wait briefly for it to finish
   for _ in $(seq 1 120); do
     [[ -d "$lock_dir" ]] || break
     sleep 0.5
@@ -48,29 +49,48 @@ fi
 trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
 
 if ! command -v cargo >/dev/null 2>&1; then
-  echo "cargo not found. Install the Rust toolchain (e.g. 'pacman -S rust') to build the Pixel Buds bridge." >&2
+  echo "cargo not found. Install the Rust toolchain to build the Pixel Buds bridge." >&2
   exit 1
 fi
 
-# Build release binary and place in bin/
-cargo build --release --manifest-path "$root/Cargo.toml"
+had_service_unit=0
+if [[ -f "$service_dst" ]]; then
+  had_service_unit=1
+fi
+
+# Build release binary strictly against the reviewed Cargo.lock
+cargo build --release --locked --manifest-path "$root/Cargo.toml"
 mkdir -p "$root/bin"
 install -Dm755 "$root/target/release/pixel-buds" "$bin_path"
 chmod +x "$bin_path" "$root/setup"
 
 install -Dm644 "$root/systemd/pixel-buds.service" "$service_dst"
-
 systemctl --user daemon-reload
-systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
-systemctl --user enable pixel-buds.service
-systemctl --user restart pixel-buds.service
 
-# Populate initial status
-"$bin_path" poll >/dev/null 2>&1 || true
+if (( ensure_mode )); then
+  if (( ! had_service_unit )); then
+    # True first-time install: enable and start the user service once
+    systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
+    systemctl --user enable --now pixel-buds.service
+  elif systemctl --user is-active --quiet pixel-buds.service; then
+    # Upgrade of an already-running service: restart to pick up the new binary
+    systemctl --user restart pixel-buds.service
+  fi
+else
+  # Explicit manual invocation: enable and restart the service
+  systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
+  systemctl --user enable pixel-buds.service
+  systemctl --user restart pixel-buds.service
+fi
+
+# Populate initial status when the service is running
+if systemctl --user is-active --quiet pixel-buds.service; then
+  "$bin_path" poll >/dev/null 2>&1 || true
+fi
 
 # Rescan shell plugins when run manually
 if (( ! ensure_mode )); then
   omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 fi
 
-echo "Pixel Buds Pro 2 Rust plugin setup complete and service running."
+echo "Pixel Buds Pro 2 Rust plugin setup complete."

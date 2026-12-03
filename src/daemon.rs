@@ -11,9 +11,9 @@ use bluer::rfcomm::{Profile, ProfileHandle, ReqError, Role, Stream};
 use bluer::{Adapter, Address, Device, Session};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::UnixListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use maestro::protocol::codec::Codec;
 use maestro::protocol::types::{settings_rsp, OobeAction, RuntimeInfo, SettingsRsp};
@@ -38,6 +38,10 @@ const RESUME_DEBOUNCE: Duration = Duration::from_millis(500);
 const OOBE_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const MEDIA_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(1500);
 const BLUEZ_BATTERY_REFRESH: Duration = Duration::from_secs(30);
+const MAX_SOCK_CONNECTIONS: usize = 16;
+const MAX_CONTROL_QUEUE: usize = 32;
+const MAX_SOCK_REQUEST_BYTES: u64 = 4096;
+const SOCK_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 const PIXEL_BUDS_CLASS: u32 = 0x240404;
 const PIXEL_BUDS2_CLASS: u32 = 0x244404;
@@ -220,9 +224,10 @@ impl Daemon {
         let _ = self.write_status(&initial_status);
 
         let shared_status = Arc::new(Mutex::new(initial_status));
-        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMsg>(MAX_CONTROL_QUEUE);
+        let conn_limit = Arc::new(Semaphore::new(MAX_SOCK_CONNECTIONS));
 
-        // Spawn Unix control socket server
+        // Spawn bounded Unix control socket server
         let status_for_sock = Arc::clone(&shared_status);
         tokio::spawn(async move {
             loop {
@@ -230,13 +235,29 @@ impl Daemon {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let status_ref = Arc::clone(&status_for_sock);
                 let tx = ctrl_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let (reader, mut writer) = stream.into_split();
-                    let mut lines = TokioBufReader::new(reader).lines();
-                    if let Ok(Some(line)) = lines.next_line().await {
-                        let resp = match serde_json::from_str::<DaemonRequest>(&line) {
+                    let mut limited_reader = TokioBufReader::new(reader.take(MAX_SOCK_REQUEST_BYTES));
+                    let mut line = String::new();
+                    let read_res = tokio::time::timeout(
+                        SOCK_IO_TIMEOUT,
+                        limited_reader.read_line(&mut line),
+                    )
+                    .await;
+
+                    let resp = match read_res {
+                        Ok(Ok(0)) => return,
+                        Ok(Ok(n)) if (n as u64) >= MAX_SOCK_REQUEST_BYTES && !line.ends_with('\n') => {
+                            err_response("Request exceeds maximum allowed size")
+                        }
+                        Ok(Ok(_)) => match serde_json::from_str::<DaemonRequest>(line.trim()) {
                             Ok(DaemonRequest::Poll) => {
                                 let st = status_ref.lock().unwrap().clone();
                                 DaemonResponse {
@@ -248,87 +269,63 @@ impl Daemon {
                             }
                             Ok(DaemonRequest::SetAnc { value }) => {
                                 let (reply_tx, reply_rx) = oneshot::channel();
-                                if tx
-                                    .send(ControlMsg::SetAnc {
-                                        value,
-                                        reply: reply_tx,
-                                    })
-                                    .is_ok()
-                                {
-                                    match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
+                                match tx.try_send(ControlMsg::SetAnc {
+                                    value,
+                                    reply: reply_tx,
+                                }) {
+                                    Ok(()) => match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
                                         Ok(Ok(Ok(mode))) => DaemonResponse {
                                             ok: true,
                                             mode: Some(mode),
                                             status: None,
                                             error: None,
                                         },
-                                        Ok(Ok(Err(e))) => DaemonResponse {
-                                            ok: false,
-                                            mode: None,
-                                            status: None,
-                                            error: Some(e.to_string()),
-                                        },
-                                        _ => DaemonResponse {
-                                            ok: false,
-                                            mode: None,
-                                            status: None,
-                                            error: Some("Timed out communicating with earbuds".to_string()),
-                                        },
+                                        Ok(Ok(Err(e))) => err_response(&e.to_string()),
+                                        _ => err_response("Timed out communicating with earbuds"),
+                                    },
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        err_response("Daemon command queue full")
                                     }
-                                } else {
-                                    DaemonResponse {
-                                        ok: false,
-                                        mode: None,
-                                        status: None,
-                                        error: Some("Daemon channel closed".to_string()),
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        err_response("Daemon channel closed")
                                     }
                                 }
                             }
                             Ok(DaemonRequest::CycleAnc) => {
                                 let (reply_tx, reply_rx) = oneshot::channel();
-                                if tx.send(ControlMsg::CycleAnc { reply: reply_tx }).is_ok() {
-                                    match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
+                                match tx.try_send(ControlMsg::CycleAnc { reply: reply_tx }) {
+                                    Ok(()) => match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
                                         Ok(Ok(Ok(mode))) => DaemonResponse {
                                             ok: true,
                                             mode: Some(mode),
                                             status: None,
                                             error: None,
                                         },
-                                        Ok(Ok(Err(e))) => DaemonResponse {
-                                            ok: false,
-                                            mode: None,
-                                            status: None,
-                                            error: Some(e.to_string()),
-                                        },
-                                        _ => DaemonResponse {
-                                            ok: false,
-                                            mode: None,
-                                            status: None,
-                                            error: Some("Timed out cycling ANC".to_string()),
-                                        },
+                                        Ok(Ok(Err(e))) => err_response(&e.to_string()),
+                                        _ => err_response("Timed out cycling ANC"),
+                                    },
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        err_response("Daemon command queue full")
                                     }
-                                } else {
-                                    DaemonResponse {
-                                        ok: false,
-                                        mode: None,
-                                        status: None,
-                                        error: Some("Daemon channel closed".to_string()),
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        err_response("Daemon channel closed")
                                     }
                                 }
                             }
                             Ok(DaemonRequest::SetSetting { key, value }) => {
                                 let (reply_tx, reply_rx) = oneshot::channel();
-                                if tx
-                                    .send(ControlMsg::SetSetting {
-                                        key,
-                                        value,
-                                        reply: reply_tx,
-                                    })
-                                    .is_ok()
-                                {
-                                    wait_unit_reply(reply_rx, "Timed out setting option").await
-                                } else {
-                                    err_response("Daemon channel closed")
+                                match tx.try_send(ControlMsg::SetSetting {
+                                    key,
+                                    value,
+                                    reply: reply_tx,
+                                }) {
+                                    Ok(()) => wait_unit_reply(reply_rx, "Timed out setting option").await,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        err_response("Daemon command queue full")
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        err_response("Daemon channel closed")
+                                    }
                                 }
                             }
                             Ok(DaemonRequest::SetEq {
@@ -339,49 +336,52 @@ impl Daemon {
                                 upper_treble,
                             }) => {
                                 let (reply_tx, reply_rx) = oneshot::channel();
-                                if tx
-                                    .send(ControlMsg::SetEq {
-                                        low_bass,
-                                        bass,
-                                        mid,
-                                        treble,
-                                        upper_treble,
-                                        reply: reply_tx,
-                                    })
-                                    .is_ok()
-                                {
-                                    wait_unit_reply(reply_rx, "Timed out setting equalizer").await
-                                } else {
-                                    err_response("Daemon channel closed")
+                                match tx.try_send(ControlMsg::SetEq {
+                                    low_bass,
+                                    bass,
+                                    mid,
+                                    treble,
+                                    upper_treble,
+                                    reply: reply_tx,
+                                }) {
+                                    Ok(()) => wait_unit_reply(reply_rx, "Timed out setting equalizer").await,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        err_response("Daemon command queue full")
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        err_response("Daemon channel closed")
+                                    }
                                 }
                             }
                             Ok(DaemonRequest::SetBalance { value }) => {
                                 let (reply_tx, reply_rx) = oneshot::channel();
-                                if tx
-                                    .send(ControlMsg::SetBalance {
-                                        value,
-                                        reply: reply_tx,
-                                    })
-                                    .is_ok()
-                                {
-                                    wait_unit_reply(reply_rx, "Timed out setting audio balance").await
-                                } else {
-                                    err_response("Daemon channel closed")
+                                match tx.try_send(ControlMsg::SetBalance {
+                                    value,
+                                    reply: reply_tx,
+                                }) {
+                                    Ok(()) => wait_unit_reply(reply_rx, "Timed out setting audio balance").await,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        err_response("Daemon command queue full")
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        err_response("Daemon channel closed")
+                                    }
                                 }
                             }
                             Ok(DaemonRequest::SetGestureControl { left, right }) => {
                                 let (reply_tx, reply_rx) = oneshot::channel();
-                                if tx
-                                    .send(ControlMsg::SetGestureControl {
-                                        left,
-                                        right,
-                                        reply: reply_tx,
-                                    })
-                                    .is_ok()
-                                {
-                                    wait_unit_reply(reply_rx, "Timed out setting touch & hold").await
-                                } else {
-                                    err_response("Daemon channel closed")
+                                match tx.try_send(ControlMsg::SetGestureControl {
+                                    left,
+                                    right,
+                                    reply: reply_tx,
+                                }) {
+                                    Ok(()) => wait_unit_reply(reply_rx, "Timed out setting touch & hold").await,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        err_response("Daemon command queue full")
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        err_response("Daemon channel closed")
+                                    }
                                 }
                             }
                             Ok(DaemonRequest::SetAncLoop {
@@ -391,34 +391,34 @@ impl Daemon {
                                 off,
                             }) => {
                                 let (reply_tx, reply_rx) = oneshot::channel();
-                                if tx
-                                    .send(ControlMsg::SetAncLoop {
-                                        active,
-                                        aware,
-                                        adaptive,
-                                        off,
-                                        reply: reply_tx,
-                                    })
-                                    .is_ok()
-                                {
-                                    wait_unit_reply(reply_rx, "Timed out setting ANC cycle").await
-                                } else {
-                                    err_response("Daemon channel closed")
+                                match tx.try_send(ControlMsg::SetAncLoop {
+                                    active,
+                                    aware,
+                                    adaptive,
+                                    off,
+                                    reply: reply_tx,
+                                }) {
+                                    Ok(()) => wait_unit_reply(reply_rx, "Timed out setting ANC cycle").await,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        err_response("Daemon command queue full")
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        err_response("Daemon channel closed")
+                                    }
                                 }
                             }
-                            Err(e) => DaemonResponse {
-                                ok: false,
-                                mode: None,
-                                status: None,
-                                error: Some(format!("Invalid request: {}", e)),
-                            },
-                        };
+                            Err(e) => err_response(&format!("Invalid request: {}", e)),
+                        },
+                        _ => return,
+                    };
 
-                        if let Ok(mut out) = serde_json::to_string(&resp) {
-                            out.push('\n');
+                    if let Ok(mut out) = serde_json::to_string(&resp) {
+                        out.push('\n');
+                        let _ = tokio::time::timeout(SOCK_IO_TIMEOUT, async {
                             let _ = writer.write_all(out.as_bytes()).await;
                             let _ = writer.flush().await;
-                        }
+                        })
+                        .await;
                     }
                 });
             }
@@ -561,7 +561,7 @@ impl Daemon {
         mac: &str,
         name: &str,
         shared_status: &Arc<Mutex<PluginStatus>>,
-        ctrl_rx: &mut mpsc::UnboundedReceiver<ControlMsg>,
+        ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
         media: &mut MediaController,
         prev_left_in_ear: &mut Option<bool>,
         prev_right_in_ear: &mut Option<bool>,
