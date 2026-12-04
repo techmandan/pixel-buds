@@ -5,6 +5,7 @@ export PATH="${HOME}/.cargo/bin:${HOME}/.local/bin:${PATH}"
 
 root="$(cd -P "$(dirname "$0")" && pwd)"
 bin_path="$root/bin/pixel-buds"
+service_src="$root/systemd/pixel-buds.service"
 service_dst="${HOME}/.config/systemd/user/pixel-buds.service"
 state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/pixel-buds"
 stamp_file="$state_dir/build-provenance.sha256"
@@ -40,31 +41,37 @@ compute_file_hash() {
 write_provenance_stamp() {
   local src_hash="$1"
   local bin_hash="$2"
+  local unit_hash="$3"
   mkdir -p -m 700 "$state_dir"
   chmod 700 "$state_dir"
   local tmp_stamp="${stamp_file}.tmp.$$"
   umask 077
-  printf 'locked-v1 %s %s\n' "$src_hash" "$bin_hash" > "$tmp_stamp"
+  printf 'locked-v2 %s %s %s\n' "$src_hash" "$bin_hash" "$unit_hash" > "$tmp_stamp"
   chmod 600 "$tmp_stamp"
   mv -f "$tmp_stamp" "$stamp_file"
 }
 
-# Verify build provenance purely via SHA-256 hashes without executing the binary.
+# Verify build and installed unit provenance purely via SHA-256 hashes without executing the binary.
 is_installed_and_current() {
   [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || return 1
-  [[ -f "$service_dst" ]] || return 1
+  [[ -f "$service_src" && ! -L "$service_src" ]] || return 1
+  [[ -f "$service_dst" && ! -L "$service_dst" ]] || return 1
   [[ -f "$stamp_file" && ! -L "$stamp_file" ]] || return 1
 
-  local stamp_tag recorded_src recorded_bin
-  read -r stamp_tag recorded_src recorded_bin < "$stamp_file" || return 1
-  [[ "$stamp_tag" == "locked-v1" && -n "$recorded_src" && -n "$recorded_bin" ]] || return 1
+  local stamp_tag recorded_src recorded_bin recorded_unit
+  read -r stamp_tag recorded_src recorded_bin recorded_unit < "$stamp_file" || return 1
+  [[ "$stamp_tag" == "locked-v2" && -n "$recorded_src" && -n "$recorded_bin" && -n "$recorded_unit" ]] || return 1
 
-  local current_src current_bin
+  local current_src current_bin current_unit_src current_unit_dst
   current_src="$(compute_source_hash)" || return 1
   [[ "$recorded_src" == "$current_src" ]] || return 1
 
   current_bin="$(compute_file_hash "$bin_path")" || return 1
   [[ "$recorded_bin" == "$current_bin" ]] || return 1
+
+  current_unit_src="$(compute_file_hash "$service_src")" || return 1
+  current_unit_dst="$(compute_file_hash "$service_dst")" || return 1
+  [[ "$recorded_unit" == "$current_unit_src" && "$current_unit_dst" == "$current_unit_src" ]] || return 1
 
   return 0
 }
@@ -74,19 +81,21 @@ if (( verify_mode )); then
   if is_installed_and_current; then
     exit 0
   fi
-  echo "Refusing to start pixel-buds: binary provenance does not match current locked sources." >&2
+  echo "Refusing to start pixel-buds: binary or unit provenance does not match current locked sources." >&2
   exit 1
 fi
 
-# In --ensure mode, if the binary provenance matches the current locked sources
-# and the service unit is already installed, do not touch the service state
-# (respecting users who intentionally stopped or disabled pixel-buds.service).
+# In --ensure mode, if the binary and installed unit provenance match the current
+# locked sources, do not touch the service state (respecting users who intentionally
+# stopped or disabled pixel-buds.service).
 if (( ensure_mode )) && is_installed_and_current; then
   exit 0
 fi
 
-# Prevent concurrent builds if QML reloads during compilation
-lock_dir="${XDG_RUNTIME_DIR:-/tmp}/pixel-buds-setup.lock"
+# Prevent concurrent builds using a private lock inside the 0700 state directory.
+mkdir -p -m 700 "$state_dir"
+chmod 700 "$state_dir"
+lock_dir="$state_dir/setup.lock"
 if ! mkdir "$lock_dir" 2>/dev/null; then
   for _ in $(seq 1 120); do
     [[ -d "$lock_dir" ]] || break
@@ -110,6 +119,9 @@ if [[ -f "$service_dst" ]]; then
   had_service_unit=1
 fi
 
+# Invalidate any prior provenance stamp before mutating installed artifacts.
+rm -f "$stamp_file"
+
 # Build release binary strictly against the reviewed Cargo.lock into a pinned target dir.
 build_target_dir="$root/target"
 built_bin="$build_target_dir/release/pixel-buds"
@@ -123,15 +135,30 @@ if [[ ! -f "$built_bin" || -L "$built_bin" ]]; then
   exit 1
 fi
 
+# Atomically install the built binary.
 mkdir -p "$root/bin"
-install -Dm755 "$built_bin" "$bin_path"
+tmp_bin="${bin_path}.tmp.$$"
+install -Dm755 "$built_bin" "$tmp_bin"
+mv -f "$tmp_bin" "$bin_path"
 chmod +x "$bin_path" "$root/setup"
 
-bin_hash="$(compute_file_hash "$bin_path")"
-write_provenance_stamp "$src_hash" "$bin_hash"
-
-install -Dm644 "$root/systemd/pixel-buds.service" "$service_dst"
+# Atomically install the systemd user unit and reload systemd BEFORE stamping provenance.
+mkdir -p "$(dirname "$service_dst")"
+tmp_unit="${service_dst}.tmp.$$"
+install -Dm644 "$service_src" "$tmp_unit"
+mv -f "$tmp_unit" "$service_dst"
 systemctl --user daemon-reload
+
+# Verify sources did not change during the build, then record provenance last.
+post_src_hash="$(compute_source_hash)"
+if [[ "$post_src_hash" != "$src_hash" ]]; then
+  echo "Sources changed while building pixel-buds; aborting provenance stamp." >&2
+  exit 1
+fi
+
+bin_hash="$(compute_file_hash "$bin_path")"
+unit_hash="$(compute_file_hash "$service_dst")"
+write_provenance_stamp "$src_hash" "$bin_hash" "$unit_hash"
 
 if (( ensure_mode )); then
   svc_state="$(systemctl --user is-active pixel-buds.service 2>/dev/null || true)"
