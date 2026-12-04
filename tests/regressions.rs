@@ -19,8 +19,8 @@ fn setup_enforces_locked_cargo_build() {
         "setup must remove any stale target binary before building"
     );
     assert!(
-        !setup.contains("/tmp/pixel-buds-setup.lock"),
-        "setup lock must live in private 0700 state_dir, not /tmp"
+        setup.contains("flock -w 60 9") && !setup.contains("mkdir \"$lock_dir\""),
+        "setup must use kernel-managed flock instead of a persistent mkdir lock directory"
     );
 }
 
@@ -33,12 +33,15 @@ fn setup_records_provenance_strictly_after_unit_install_and_daemon_reload() {
     let reload_pos = setup
         .find("systemctl --user daemon-reload")
         .expect("setup must reload systemd user daemon");
+    let bin_mv_pos = setup
+        .find("mv -f \"$tmp_bin\" \"$bin_path\"")
+        .expect("setup must atomically install binary");
     let stamp_pos = setup
         .find("write_provenance_stamp \"$src_hash\" \"$bin_hash\" \"$unit_hash\"")
         .expect("setup must write provenance stamp");
     assert!(
-        unit_mv_pos < reload_pos && reload_pos < stamp_pos,
-        "provenance stamp must only be written after unit install AND daemon-reload succeed"
+        unit_mv_pos < reload_pos && reload_pos < bin_mv_pos && bin_mv_pos < stamp_pos,
+        "must install unit -> daemon-reload -> install binary -> write provenance stamp"
     );
 }
 
@@ -275,6 +278,10 @@ fn setup_does_not_stamp_if_daemon_reload_fails() {
     fs::write(&mock_systemctl, "#!/usr/bin/env bash\nexit 1\n").unwrap();
     fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
+    // Pre-create a leftover setup.flock file (simulating a hard crash / reboot)
+    // to verify flock never blocks on a pre-existing lock file.
+    fs::write(tmp.join("state/pixel-buds/setup.flock"), b"").unwrap();
+
     let out = Command::new(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
@@ -290,6 +297,10 @@ fn setup_does_not_stamp_if_daemon_reload_fails() {
     assert!(
         !tmp.join("state/pixel-buds/build-provenance.sha256").exists(),
         "setup must NOT write build-provenance.sha256 if unit install or daemon-reload failed"
+    );
+    assert!(
+        !tmp.join("plugin/bin/pixel-buds").exists(),
+        "setup must NOT install bin/pixel-buds before daemon-reload succeeds"
     );
 
     let _ = fs::remove_dir_all(&tmp);
@@ -381,7 +392,7 @@ fn compute_sandbox_source_hash(plugin_dir: &Path) -> String {
     let out = Command::new("bash")
         .args([
             "-c",
-            "cd \"$1\" && sha256sum Cargo.toml Cargo.lock manifest.json systemd/pixel-buds.service src/main.rs | sha256sum | awk '{print $1}'",
+            "cd \"$1\" && sha256sum Cargo.toml Cargo.lock manifest.json setup systemd/pixel-buds.service src/main.rs | sha256sum | awk '{print $1}'",
             "--",
             plugin_dir.to_str().unwrap(),
         ])

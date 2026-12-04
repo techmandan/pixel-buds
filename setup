@@ -9,6 +9,7 @@ service_src="$root/systemd/pixel-buds.service"
 service_dst="${HOME}/.config/systemd/user/pixel-buds.service"
 state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/pixel-buds"
 stamp_file="$state_dir/build-provenance.sha256"
+lock_file="$state_dir/setup.flock"
 ensure_mode=0
 verify_mode=0
 
@@ -24,6 +25,7 @@ compute_source_hash() {
       "Cargo.toml"
       "Cargo.lock"
       "manifest.json"
+      "setup"
       "systemd/pixel-buds.service"
     )
     while IFS= read -r src_file; do
@@ -44,8 +46,9 @@ write_provenance_stamp() {
   local unit_hash="$3"
   mkdir -p -m 700 "$state_dir"
   chmod 700 "$state_dir"
-  local tmp_stamp="${stamp_file}.tmp.$$"
+  local tmp_stamp
   umask 077
+  tmp_stamp="$(mktemp "$state_dir/.build-provenance.tmp.XXXXXX")"
   printf 'locked-v2 %s %s %s\n' "$src_hash" "$bin_hash" "$unit_hash" > "$tmp_stamp"
   chmod 600 "$tmp_stamp"
   mv -f "$tmp_stamp" "$stamp_file"
@@ -85,29 +88,32 @@ if (( verify_mode )); then
   exit 1
 fi
 
-# In --ensure mode, if the binary and installed unit provenance match the current
-# locked sources, do not touch the service state (respecting users who intentionally
-# stopped or disabled pixel-buds.service).
+# Fast path in --ensure mode: if binary and installed unit provenance match the
+# current locked sources, exit immediately without touching the service state.
 if (( ensure_mode )) && is_installed_and_current; then
   exit 0
 fi
 
-# Prevent concurrent builds using a private lock inside the 0700 state directory.
+# Kernel-managed flock inside the private 0700 state directory: automatically
+# released by the OS on crash, SIGKILL, or reboot (no stale locks possible).
 mkdir -p -m 700 "$state_dir"
 chmod 700 "$state_dir"
-lock_dir="$state_dir/setup.lock"
-if ! mkdir "$lock_dir" 2>/dev/null; then
-  for _ in $(seq 1 120); do
-    [[ -d "$lock_dir" ]] || break
-    sleep 0.5
-  done
-  if (( ensure_mode )) && is_installed_and_current; then
-    exit 0
-  fi
+umask 077
+exec 9>"$lock_file"
+chmod 600 "$lock_file"
+if ! flock -w 60 9; then
   echo "Timed out waiting for another pixel-buds setup build to complete." >&2
   exit 1
 fi
-trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+
+# Re-check after acquiring the lock in case a concurrent run just completed it.
+if (( ensure_mode )) && is_installed_and_current; then
+  exit 0
+fi
+
+tmp_unit=""
+tmp_bin=""
+trap 'rm -f "${tmp_unit:-}" "${tmp_bin:-}"' EXIT
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "cargo not found. Install the Rust toolchain to build the Pixel Buds bridge." >&2
@@ -135,21 +141,25 @@ if [[ ! -f "$built_bin" || -L "$built_bin" ]]; then
   exit 1
 fi
 
-# Atomically install the built binary.
-mkdir -p "$root/bin"
-tmp_bin="${bin_path}.tmp.$$"
-install -Dm755 "$built_bin" "$tmp_bin"
-mv -f "$tmp_bin" "$bin_path"
-chmod +x "$bin_path" "$root/setup"
-
-# Atomically install the systemd user unit and reload systemd BEFORE stamping provenance.
+# Atomically install the systemd user unit and reload systemd BEFORE replacing
+# the binary, so even a hard interruption can never leave an older unit running
+# without the ExecStartPre provenance gate.
 mkdir -p "$(dirname "$service_dst")"
-tmp_unit="${service_dst}.tmp.$$"
-install -Dm644 "$service_src" "$tmp_unit"
+tmp_unit="$(mktemp "$(dirname "$service_dst")/.pixel-buds.service.tmp.XXXXXX")"
+install -m644 "$service_src" "$tmp_unit"
 mv -f "$tmp_unit" "$service_dst"
+tmp_unit=""
 systemctl --user daemon-reload
 
-# Verify sources did not change during the build, then record provenance last.
+# Atomically install the built binary.
+mkdir -p "$root/bin"
+tmp_bin="$(mktemp "$root/bin/.pixel-buds.tmp.XXXXXX")"
+install -m755 "$built_bin" "$tmp_bin"
+mv -f "$tmp_bin" "$bin_path"
+tmp_bin=""
+chmod +x "$bin_path" "$root/setup"
+
+# Verify sources did not change during the build, then record provenance strictly last.
 post_src_hash="$(compute_source_hash)"
 if [[ "$post_src_hash" != "$src_hash" ]]; then
   echo "Sources changed while building pixel-buds; aborting provenance stamp." >&2

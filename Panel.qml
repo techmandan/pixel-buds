@@ -965,6 +965,7 @@ Panel {
       Item { Layout.fillWidth: true }
 
       Text {
+        textFormat: Text.PlainText
         visible: collHeader.summary !== ""
         text: collHeader.summary
         color: root.dim
