@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -22,8 +23,8 @@ Panel {
   property bool deviceInfoExpanded: false
 
   readonly property bool hideWhenDisconnected: setting("hideWhenDisconnected", true) === true
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property color barIconColor: service.connected ? foreground : dim
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
@@ -242,7 +243,7 @@ Panel {
                 PixelBudsIcon {
                   anchors.centerIn: parent
                   iconSize: Style.font.display * 1.25
-                  color: service.connected ? Color.accent : root.dim
+                  color: service.connected ? Commons.Color.accent : root.dim
                 }
               }
             }
@@ -341,7 +342,7 @@ Panel {
                     radius: parent.radius
                     color: (service.hearingWellness && service.hearingWellness.liveDb >= 80)
                       ? root.urgent
-                      : Color.accent
+                      : Commons.Color.accent
                   }
 
                   // 80 dB safe limit threshold marker
@@ -566,7 +567,7 @@ Panel {
 
                   Text {
                     text: Model.formatBalance(service.balance)
-                    color: service.balance === 0 ? root.dim : Color.accent
+                    color: service.balance === 0 ? root.dim : Commons.Color.accent
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     font.bold: service.balance !== 0
@@ -1000,18 +1001,18 @@ Panel {
     implicitHeight: Style.space(26)
     radius: Style.cornerRadius
     color: active
-      ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+      ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
       : (chipMouse.containsMouse ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05))
     border.width: 1
     border.color: active
-      ? Color.accent
+      ? Commons.Color.accent
       : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.15)
 
     Text {
       id: chipText
       anchors.centerIn: parent
       text: chip.label
-      color: chip.active ? Color.accent : root.foreground
+      color: chip.active ? Commons.Color.accent : root.foreground
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: chip.active
@@ -1058,7 +1059,7 @@ Panel {
 
     Text {
       text: Model.formatEqDb(eqSlider.dragging ? eqSlider.liveValue : eqRow.value)
-      color: Math.abs(eqRow.value) > 0.05 ? Color.accent : root.dim
+      color: Math.abs(eqRow.value) > 0.05 ? Commons.Color.accent : root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       horizontalAlignment: Text.AlignRight
@@ -1162,7 +1163,7 @@ Panel {
           width: meterTrack.width * Model.levelFraction(podRow.pod ? podRow.pod.level : Model.LEVEL_UNKNOWN)
           height: parent.height
           radius: parent.radius
-          color: podRow.low ? root.urgent : (podRow.isLastKnown ? Qt.lighter(Color.accent, 1.1) : Color.accent)
+          color: podRow.low ? root.urgent : (podRow.isLastKnown ? Qt.lighter(Commons.Color.accent, 1.1) : Commons.Color.accent)
           opacity: podRow.isLastKnown ? 0.75 : 1.0
         }
       }
@@ -1230,7 +1231,7 @@ Panel {
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
       text: Model.GLYPH_CHECK
-      color: Color.accent
+      color: Commons.Color.accent
       font.family: root.fontFamily
       font.pixelSize: Style.font.body
       font.bold: true
@@ -1289,7 +1290,7 @@ Panel {
       checked: featRow.checked
       interactive: false
       foreground: root.foreground
-      accent: Color.accent
+      accent: Commons.Color.accent
     }
 
     MouseArea {
@@ -1327,7 +1328,7 @@ Panel {
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
       text: active ? "Stop" : "Ring"
-      color: active ? root.urgent : Color.accent
+      color: active ? root.urgent : Commons.Color.accent
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
       font.bold: true

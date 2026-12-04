@@ -6,33 +6,67 @@ export PATH="${HOME}/.cargo/bin:${HOME}/.local/bin:${PATH}"
 root="$(cd "$(dirname "$0")" && pwd)"
 bin_path="$root/bin/pixel-buds"
 service_dst="${HOME}/.config/systemd/user/pixel-buds.service"
+state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/pixel-buds"
+stamp_file="$state_dir/build-provenance.sha256"
 ensure_mode=0
 
 if [[ "${1:-}" == "--ensure" ]]; then
   ensure_mode=1
 fi
 
-expected_version=""
-if command -v jq >/dev/null 2>&1 && [[ -f "$root/manifest.json" ]]; then
-  expected_version="$(jq -r '.version // empty' "$root/manifest.json" 2>/dev/null || true)"
-fi
+compute_source_hash() {
+  local files=(
+    "$root/Cargo.toml"
+    "$root/Cargo.lock"
+    "$root/manifest.json"
+    "$root/systemd/pixel-buds.service"
+  )
+  while IFS= read -r src_file; do
+    files+=("$src_file")
+  done < <(find "$root/src" -type f -name '*.rs' | LC_ALL=C sort)
 
+  sha256sum "${files[@]}" | sha256sum | awk '{print $1}'
+}
+
+compute_file_hash() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+write_provenance_stamp() {
+  local src_hash="$1"
+  local bin_hash="$2"
+  mkdir -p -m 700 "$state_dir"
+  chmod 700 "$state_dir"
+  local tmp_stamp="${stamp_file}.tmp.$$"
+  umask 077
+  printf 'locked-v1 %s %s\n' "$src_hash" "$bin_hash" > "$tmp_stamp"
+  chmod 600 "$tmp_stamp"
+  mv -f "$tmp_stamp" "$stamp_file"
+}
+
+# Verify build provenance purely via SHA-256 hashes without executing the binary.
 is_installed_and_current() {
-  [[ -x "$bin_path" ]] || return 1
+  [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || return 1
   [[ -f "$service_dst" ]] || return 1
+  [[ -f "$stamp_file" && ! -L "$stamp_file" ]] || return 1
 
-  if [[ -n "$expected_version" ]]; then
-    local installed_version
-    installed_version="$("$bin_path" --version 2>/dev/null | awk '{print $2}' || true)"
-    [[ "$installed_version" == "$expected_version" ]] || return 1
-  fi
+  local stamp_tag recorded_src recorded_bin
+  read -r stamp_tag recorded_src recorded_bin < "$stamp_file" || return 1
+  [[ "$stamp_tag" == "locked-v1" && -n "$recorded_src" && -n "$recorded_bin" ]] || return 1
+
+  local current_src current_bin
+  current_src="$(compute_source_hash)" || return 1
+  [[ "$recorded_src" == "$current_src" ]] || return 1
+
+  current_bin="$(compute_file_hash "$bin_path")" || return 1
+  [[ "$recorded_bin" == "$current_bin" ]] || return 1
 
   return 0
 }
 
-# In --ensure mode, if the binary matches the manifest version and the service
-# unit is already installed, do not touch the service state (respecting users
-# who intentionally stopped or disabled pixel-buds.service).
+# In --ensure mode, if the binary provenance matches the current locked sources
+# and the service unit is already installed, do not touch the service state
+# (respecting users who intentionally stopped or disabled pixel-buds.service).
 if (( ensure_mode )) && is_installed_and_current; then
   exit 0
 fi
@@ -44,7 +78,11 @@ if ! mkdir "$lock_dir" 2>/dev/null; then
     [[ -d "$lock_dir" ]] || break
     sleep 0.5
   done
-  exit 0
+  if (( ensure_mode )) && is_installed_and_current; then
+    exit 0
+  fi
+  echo "Timed out waiting for another pixel-buds setup build to complete." >&2
+  exit 1
 fi
 trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
 
@@ -59,10 +97,14 @@ if [[ -f "$service_dst" ]]; then
 fi
 
 # Build release binary strictly against the reviewed Cargo.lock
+src_hash="$(compute_source_hash)"
 cargo build --release --locked --manifest-path "$root/Cargo.toml"
 mkdir -p "$root/bin"
 install -Dm755 "$root/target/release/pixel-buds" "$bin_path"
 chmod +x "$bin_path" "$root/setup"
+
+bin_hash="$(compute_file_hash "$bin_path")"
+write_provenance_stamp "$src_hash" "$bin_hash"
 
 install -Dm644 "$root/systemd/pixel-buds.service" "$service_dst"
 systemctl --user daemon-reload

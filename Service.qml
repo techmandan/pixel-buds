@@ -40,6 +40,7 @@ Item {
   property string findingSide: ""
   property bool bootstrapped: false
   property bool installing: false
+  property bool bridgeReady: false
 
   readonly property bool hasDevice: connected
   readonly property bool finding: findingSide !== ""
@@ -69,7 +70,7 @@ Item {
 
   function refresh() {
     stateFile.reload()
-    if (connected && !commandProcess.running && !pollProcess.running) {
+    if (bridgeReady && connected && !commandProcess.running && !pollProcess.running) {
       pollProcess.running = true
     }
   }
@@ -240,6 +241,7 @@ Item {
   }
 
   function find(side) {
+    if (!bridgeReady) return
     if (findingSide === side) {
       stopFind()
       return
@@ -251,11 +253,13 @@ Item {
 
   function stopFind() {
     findingSide = ""
+    if (!bridgeReady) return
     stopProcess.command = [bridge, "stop-find"]
     stopProcess.running = true
   }
 
   function _sendCmd(args) {
+    if (!bridgeReady) return
     var cmd = [bridge]
     for (var i = 0; i < args.length; i++) cmd.push(args[i])
     commandProcess.command = cmd
@@ -342,8 +346,10 @@ Item {
       installIndicatorTimer.stop()
       root.installing = false
       if (exitCode !== 0) {
+        root.bridgeReady = false
         root.lastError = Model.elideError(bootstrapErr.text || "Automatic setup failed")
       } else {
+        root.bridgeReady = true
         root.lastError = ""
       }
       stateFile.reload()
