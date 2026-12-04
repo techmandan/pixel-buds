@@ -6,6 +6,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+ExecStartPre=%h/.config/omarchy/plugins/pixel-buds/setup --verify
 ExecStart=%h/.config/omarchy/plugins/pixel-buds/bin/pixel-buds daemon
 Restart=always
 RestartSec=3

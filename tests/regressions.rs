@@ -11,8 +11,28 @@ fn repo_root() -> PathBuf {
 fn setup_enforces_locked_cargo_build() {
     let setup = fs::read_to_string(repo_root().join("setup")).expect("read setup");
     assert!(
-        setup.contains("cargo build --release --locked"),
-        "setup must pass --locked to cargo build so the reviewed Cargo.lock is enforced"
+        setup.contains("cargo build --release --locked --target-dir \"$build_target_dir\""),
+        "setup must pass --locked and an explicit --target-dir to cargo build"
+    );
+    assert!(
+        setup.contains("rm -f \"$built_bin\""),
+        "setup must remove any stale target binary before building"
+    );
+}
+
+#[test]
+fn systemd_service_verifies_provenance_before_exec_start() {
+    let unit = fs::read_to_string(repo_root().join("systemd/pixel-buds.service"))
+        .expect("read systemd unit");
+    let pre_pos = unit
+        .find("ExecStartPre=%h/.config/omarchy/plugins/pixel-buds/setup --verify")
+        .expect("systemd unit must run setup --verify in ExecStartPre");
+    let start_pos = unit
+        .find("ExecStart=%h/.config/omarchy/plugins/pixel-buds/bin/pixel-buds daemon")
+        .expect("systemd unit must define ExecStart");
+    assert!(
+        pre_pos < start_pos,
+        "ExecStartPre must appear before ExecStart"
     );
 }
 
@@ -130,6 +150,119 @@ fn setup_ensure_does_not_execute_untrusted_binary_or_touch_stopped_service() {
         "setup --ensure must not touch systemctl when service unit is already installed and current"
     );
 
+    // 3. --verify must succeed with a valid stamp (both directly and via a symlinked plugin path)
+    //    and fail closed when the binary or source changes, never executing the canary binary.
+    let verify_ok = Command::new(tmp.join("plugin/setup"))
+        .arg("--verify")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("XDG_RUNTIME_DIR", &tmp)
+        .output()
+        .expect("run setup --verify with valid stamp");
+    assert!(
+        verify_ok.status.success(),
+        "setup --verify should succeed with valid provenance stamp"
+    );
+    assert!(!canary_marker.exists(), "setup --verify must never execute binary");
+
+    let symlink_dir = tmp.join("plugin-link");
+    std::os::unix::fs::symlink(tmp.join("plugin"), &symlink_dir).unwrap();
+    let verify_symlink = Command::new(symlink_dir.join("setup"))
+        .arg("--verify")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("XDG_RUNTIME_DIR", &tmp)
+        .output()
+        .expect("run setup --verify via symlink");
+    assert!(
+        verify_symlink.status.success(),
+        "setup --verify via symlinked plugin dir must produce the same source hash"
+    );
+    assert!(!canary_marker.exists(), "setup --verify via symlink must never execute binary");
+
+    // Mutate source file to simulate an upstream update with a leftover older binary
+    fs::write(tmp.join("plugin/src/main.rs"), "fn main() { /* updated */ }\n").unwrap();
+    let verify_stale = Command::new(tmp.join("plugin/setup"))
+        .arg("--verify")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("XDG_RUNTIME_DIR", &tmp)
+        .output()
+        .expect("run setup --verify with stale binary");
+    assert!(
+        !verify_stale.status.success(),
+        "setup --verify must fail closed when sources changed after binary was built"
+    );
+    assert!(!canary_marker.exists(), "setup --verify must never execute stale binary");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn setup_does_not_stamp_stale_target_binary_when_cargo_writes_elsewhere() {
+    let tmp = std::env::temp_dir().join(format!("pixel-buds-targetdir-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("plugin/src")).unwrap();
+    fs::create_dir_all(tmp.join("plugin/systemd")).unwrap();
+    fs::create_dir_all(tmp.join("plugin/target/release")).unwrap();
+    fs::create_dir_all(tmp.join("home/.config/systemd/user")).unwrap();
+    fs::create_dir_all(tmp.join("state/pixel-buds")).unwrap();
+    fs::create_dir_all(tmp.join("mockbin")).unwrap();
+
+    let root = repo_root();
+    fs::copy(root.join("setup"), tmp.join("plugin/setup")).unwrap();
+    fs::set_permissions(tmp.join("plugin/setup"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::copy(root.join("Cargo.toml"), tmp.join("plugin/Cargo.toml")).unwrap();
+    fs::copy(root.join("Cargo.lock"), tmp.join("plugin/Cargo.lock")).unwrap();
+    fs::copy(root.join("manifest.json"), tmp.join("plugin/manifest.json")).unwrap();
+    fs::copy(
+        root.join("systemd/pixel-buds.service"),
+        tmp.join("plugin/systemd/pixel-buds.service"),
+    )
+    .unwrap();
+    fs::write(tmp.join("plugin/src/main.rs"), "fn main() {}\n").unwrap();
+
+    // Plant a stale leftover binary in target/release/pixel-buds
+    let stale_target_bin = tmp.join("plugin/target/release/pixel-buds");
+    fs::write(&stale_target_bin, b"stale-old-binary").unwrap();
+    fs::set_permissions(&stale_target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Mock cargo that succeeds WITHOUT writing to target/release/pixel-buds
+    // (simulating a redirected output path) and records its arguments.
+    let cargo_args_log = tmp.join("cargo-args.log");
+    let mock_cargo = tmp.join("mockbin/cargo");
+    fs::write(
+        &mock_cargo,
+        format!("#!/usr/bin/env bash\necho \"$*\" > '{}'\nexit 0\n", cargo_args_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(tmp.join("plugin/setup"))
+        .arg("--ensure")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("XDG_RUNTIME_DIR", &tmp)
+        .env("CARGO_TARGET_DIR", tmp.join("elsewhere"))
+        .env("PATH", format!("{}:/usr/bin:/bin", tmp.join("mockbin").display()))
+        .output()
+        .expect("run setup --ensure with mock cargo");
+
+    assert!(
+        !out.status.success(),
+        "setup must fail if cargo did not produce a fresh binary at the pinned target path"
+    );
+    let args = fs::read_to_string(&cargo_args_log).expect("cargo should have been invoked");
+    assert!(
+        args.contains("--locked") && args.contains("--target-dir"),
+        "cargo must be invoked with --locked and --target-dir, got: {}",
+        args
+    );
+    assert!(
+        !tmp.join("state/pixel-buds/build-provenance.sha256").exists(),
+        "setup must not write a provenance stamp when the fresh binary was not produced"
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -150,7 +283,7 @@ fn compute_sandbox_source_hash(plugin_dir: &Path) -> String {
     let out = Command::new("bash")
         .args([
             "-c",
-            "sha256sum \"$1/Cargo.toml\" \"$1/Cargo.lock\" \"$1/manifest.json\" \"$1/systemd/pixel-buds.service\" \"$1/src/main.rs\" | sha256sum | awk '{print $1}'",
+            "cd \"$1\" && sha256sum Cargo.toml Cargo.lock manifest.json systemd/pixel-buds.service src/main.rs | sha256sum | awk '{print $1}'",
             "--",
             plugin_dir.to_str().unwrap(),
         ])

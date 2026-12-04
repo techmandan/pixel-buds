@@ -3,29 +3,34 @@ set -euo pipefail
 
 export PATH="${HOME}/.cargo/bin:${HOME}/.local/bin:${PATH}"
 
-root="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd -P "$(dirname "$0")" && pwd)"
 bin_path="$root/bin/pixel-buds"
 service_dst="${HOME}/.config/systemd/user/pixel-buds.service"
 state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/pixel-buds"
 stamp_file="$state_dir/build-provenance.sha256"
 ensure_mode=0
+verify_mode=0
 
-if [[ "${1:-}" == "--ensure" ]]; then
-  ensure_mode=1
-fi
+case "${1:-}" in
+  --ensure) ensure_mode=1 ;;
+  --verify) verify_mode=1 ;;
+esac
 
 compute_source_hash() {
-  local files=(
-    "$root/Cargo.toml"
-    "$root/Cargo.lock"
-    "$root/manifest.json"
-    "$root/systemd/pixel-buds.service"
-  )
-  while IFS= read -r src_file; do
-    files+=("$src_file")
-  done < <(find "$root/src" -type f -name '*.rs' | LC_ALL=C sort)
+  (
+    cd "$root"
+    local files=(
+      "Cargo.toml"
+      "Cargo.lock"
+      "manifest.json"
+      "systemd/pixel-buds.service"
+    )
+    while IFS= read -r src_file; do
+      files+=("$src_file")
+    done < <(find src -type f -name '*.rs' | LC_ALL=C sort)
 
-  sha256sum "${files[@]}" | sha256sum | awk '{print $1}'
+    sha256sum "${files[@]}" | sha256sum | awk '{print $1}'
+  )
 }
 
 compute_file_hash() {
@@ -64,6 +69,15 @@ is_installed_and_current() {
   return 0
 }
 
+# Fail-closed provenance verification mode used by systemd ExecStartPre.
+if (( verify_mode )); then
+  if is_installed_and_current; then
+    exit 0
+  fi
+  echo "Refusing to start pixel-buds: binary provenance does not match current locked sources." >&2
+  exit 1
+fi
+
 # In --ensure mode, if the binary provenance matches the current locked sources
 # and the service unit is already installed, do not touch the service state
 # (respecting users who intentionally stopped or disabled pixel-buds.service).
@@ -96,11 +110,21 @@ if [[ -f "$service_dst" ]]; then
   had_service_unit=1
 fi
 
-# Build release binary strictly against the reviewed Cargo.lock
+# Build release binary strictly against the reviewed Cargo.lock into a pinned target dir.
+build_target_dir="$root/target"
+built_bin="$build_target_dir/release/pixel-buds"
+rm -f "$built_bin"
+
 src_hash="$(compute_source_hash)"
-cargo build --release --locked --manifest-path "$root/Cargo.toml"
+cargo build --release --locked --target-dir "$build_target_dir" --manifest-path "$root/Cargo.toml"
+
+if [[ ! -f "$built_bin" || -L "$built_bin" ]]; then
+  echo "Expected locked release binary was not produced at $built_bin" >&2
+  exit 1
+fi
+
 mkdir -p "$root/bin"
-install -Dm755 "$root/target/release/pixel-buds" "$bin_path"
+install -Dm755 "$built_bin" "$bin_path"
 chmod +x "$bin_path" "$root/setup"
 
 bin_hash="$(compute_file_hash "$bin_path")"
@@ -110,12 +134,13 @@ install -Dm644 "$root/systemd/pixel-buds.service" "$service_dst"
 systemctl --user daemon-reload
 
 if (( ensure_mode )); then
+  svc_state="$(systemctl --user is-active pixel-buds.service 2>/dev/null || true)"
   if (( ! had_service_unit )); then
     # True first-time install: enable and start the user service once
     systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
     systemctl --user enable --now pixel-buds.service
-  elif systemctl --user is-active --quiet pixel-buds.service; then
-    # Upgrade of an already-running service: restart to pick up the new binary
+  elif [[ "$svc_state" == "active" || "$svc_state" == "activating" ]]; then
+    # Upgrade of an already-running (or ExecStartPre-waiting) service
     systemctl --user restart pixel-buds.service
   fi
 else
