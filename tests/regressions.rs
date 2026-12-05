@@ -352,6 +352,44 @@ fn setup_refuses_when_effective_unit_has_dropins_or_foreign_fragment() {
 }
 
 #[test]
+fn setup_fails_closed_when_dropin_query_fails() {
+    let tmp = setup_sandbox("dropin-query-fail");
+    install_mock_cargo_writing_binary(&tmp);
+
+    let unit_path = tmp.join("home/.config/systemd/user/pixel-buds.service");
+    let mock_systemctl = tmp.join("mockbin/systemctl");
+    // FragmentPath succeeds, but DropInPaths query fails with exit 1 and empty stdout.
+    fs::write(
+        &mock_systemctl,
+        format!(
+            "#!/usr/bin/env bash\nif [[ \"$*\" == *\"FragmentPath\"* ]]; then echo '{}'; exit 0; fi\nif [[ \"$*\" == *\"DropInPaths\"* ]]; then exit 1; fi\nexit 0\n",
+            unit_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new("bash")
+        .arg(tmp.join("plugin/setup"))
+        .arg("--ensure")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("PATH", format!("{}:/usr/bin:/bin", tmp.join("mockbin").display()))
+        .output()
+        .expect("run setup --ensure when DropInPaths query fails");
+
+    assert!(
+        !out.status.success(),
+        "setup must fail closed when systemctl show DropInPaths exits non-zero"
+    );
+    assert!(!tmp.join("plugin/bin/pixel-buds").exists());
+    assert!(!tmp.join("state/pixel-buds/build-provenance.sha256").exists());
+    assert!(!tmp.join("state/pixel-buds/setup-complete.sha256").exists());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn setup_does_not_mark_complete_if_first_activation_fails() {
     let tmp = setup_sandbox("activation-fail");
     install_mock_cargo_writing_binary(&tmp);

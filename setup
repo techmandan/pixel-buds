@@ -94,13 +94,18 @@ is_owned_unit_file() {
 # Verify systemd's effective unit fragment is our exact user unit with zero drop-in overrides.
 verify_effective_unit() {
   local frag dropins
-  frag="$(systemctl --user show -p FragmentPath --value pixel-buds.service 2>/dev/null || true)"
-  dropins="$(systemctl --user show -p DropInPaths --value pixel-buds.service 2>/dev/null || true)"
+  if ! frag="$(systemctl --user show -p FragmentPath --value pixel-buds.service 2>/dev/null)"; then
+    echo "Refusing to manage pixel-buds.service: failed to query FragmentPath from systemd." >&2
+    return 1
+  fi
+  if ! dropins="$(systemctl --user show -p DropInPaths --value pixel-buds.service 2>/dev/null)"; then
+    echo "Refusing to manage pixel-buds.service: failed to query DropInPaths from systemd." >&2
+    return 1
+  fi
 
-  local expected_frag
-  expected_frag="$(realpath -m "$service_dst" 2>/dev/null || echo "$service_dst")"
-  local actual_frag
-  actual_frag="$(realpath -m "$frag" 2>/dev/null || echo "$frag")"
+  local expected_frag actual_frag
+  expected_frag="$(realpath -m "$service_dst")"
+  actual_frag="$(realpath -m "$frag")"
 
   if [[ -z "$frag" || "$actual_frag" != "$expected_frag" ]]; then
     echo "Refusing to manage pixel-buds.service: effective FragmentPath ('$frag') does not match '$service_dst'." >&2
