@@ -155,8 +155,22 @@ fn find_rs_retains_child_ownership_without_pid_kill_or_pkill() {
         "src/find.rs must not track child processes via PID files"
     );
     assert!(
-        find_rs.contains("self.child.kill()"),
+        find_rs.contains("child.kill()"),
         "src/find.rs must terminate its owned Child handle directly"
+    );
+    let bind_pos = find_rs
+        .find("let listener = self.bind_control_socket()?;")
+        .and_then(|_| find_rs.rfind("let listener = self.bind_control_socket()?;"))
+        .expect("start() must bind control socket");
+    let pause_pos = find_rs
+        .find("guard.pause_media();")
+        .expect("start() must pause media via guard");
+    let spawn_pos = find_rs
+        .find("Command::new(\"paplay\")")
+        .expect("start() must spawn paplay");
+    assert!(
+        bind_pos < pause_pos && pause_pos < spawn_pos,
+        "start() must bind control socket and install guard before pausing media or spawning paplay"
     );
 }
 

@@ -20,17 +20,34 @@ pub struct Finder {
 
 struct ActiveChimeGuard<'a> {
     finder: &'a Finder,
-    child: Child,
+    child: Option<Child>,
+    paused_media: bool,
 }
 
 impl<'a> ActiveChimeGuard<'a> {
-    fn new(finder: &'a Finder, child: Child) -> Self {
-        Self { finder, child }
+    fn new(finder: &'a Finder) -> Self {
+        Self {
+            finder,
+            child: None,
+            paused_media: false,
+        }
+    }
+
+    fn pause_media(&mut self) {
+        self.finder.pause_playback();
+        self.paused_media = true;
+    }
+
+    fn set_child(&mut self, child: Child) {
+        self.child = Some(child);
     }
 
     fn wait_or_stop(&mut self, listener: &UnixListener) {
         loop {
-            match self.child.try_wait() {
+            let Some(ref mut child) = self.child else {
+                break;
+            };
+            match child.try_wait() {
                 Ok(Some(_)) | Err(_) => break,
                 Ok(None) => {}
             }
@@ -42,8 +59,8 @@ impl<'a> ActiveChimeGuard<'a> {
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let msg = String::from_utf8_lossy(&buf[..n]);
                     if msg.trim().eq_ignore_ascii_case("stop") {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
+                        let _ = child.kill();
+                        let _ = child.wait();
                         let _ = stream.write_all(b"stopped\n");
                         let _ = stream.flush();
                         break;
@@ -62,14 +79,18 @@ impl<'a> ActiveChimeGuard<'a> {
 
 impl Drop for ActiveChimeGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
+        if let Some(ref mut child) = self.child {
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
         }
-        let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.finder.sock_file);
         let _ = std::fs::remove_file(&self.finder.sink_file);
         let _ = std::fs::remove_file(&self.finder.wav_file);
-        self.finder.resume_playback();
+        if self.paused_media {
+            self.finder.resume_playback();
+        }
     }
 }
 
@@ -309,9 +330,12 @@ impl Finder {
         Ok(listener)
     }
 
-    fn run_owned_child(&self, child: Child) -> Result<()> {
+    #[cfg(test)]
+    fn run_owned_child(&self, spawn_fn: impl FnOnce() -> Result<Child>) -> Result<()> {
         let listener = self.bind_control_socket()?;
-        let mut guard = ActiveChimeGuard::new(self, child);
+        let mut guard = ActiveChimeGuard::new(self);
+        let child = spawn_fn()?;
+        guard.set_child(child);
         guard.wait_or_stop(&listener);
         Ok(())
     }
@@ -328,15 +352,17 @@ impl Finder {
         }
 
         self.stop();
-        self.pause_playback();
 
+        // Bind control socket and install Drop guard BEFORE pausing media or spawning paplay
+        // so any failure cleans up socket, temp files, owned child, and media playback.
+        let listener = self.bind_control_socket()?;
+        let mut guard = ActiveChimeGuard::new(self);
+
+        guard.pause_media();
         let _ = crate::pbp::write_private_atomic(&self.sink_file, sink.as_bytes());
-        if let Err(e) = self.generate_wav(&side) {
-            self.resume_playback();
-            return Err(e);
-        }
+        self.generate_wav(&side)?;
 
-        let child = match Command::new("paplay")
+        let child = Command::new("paplay")
             .arg(format!("--device={}", sink))
             .arg("--stream-name=pixel-buds-find-tone")
             .arg(&self.wav_file)
@@ -344,17 +370,11 @@ impl Finder {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_file(&self.sink_file);
-                let _ = std::fs::remove_file(&self.wav_file);
-                self.resume_playback();
-                return Err(e).context("Failed to run paplay");
-            }
-        };
+            .context("Failed to run paplay")?;
 
-        self.run_owned_child(child)
+        guard.set_child(child);
+        guard.wait_or_stop(&listener);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -383,16 +403,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let finder = Arc::new(Finder::with_dir(dir.clone()));
 
-        let child = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleep child");
-
         let f_bg = Arc::clone(&finder);
-        let handle = thread::spawn(move || f_bg.run_owned_child(child));
+        let handle = thread::spawn(move || {
+            f_bg.run_owned_child(|| {
+                Command::new("sleep")
+                    .arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("spawn sleep child")
+            })
+        });
 
         // Wait until control socket is bound
         for _ in 0..40 {
@@ -409,5 +431,31 @@ mod tests {
 
         assert!(!finder.sock_path().exists(), "socket should be cleaned up");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_bind_failure_aborts_before_spawning_child() {
+        // Point sock_file inside a non-existent directory so bind_control_socket() fails
+        let bad_dir = std::env::temp_dir().join(format!(
+            "pixel-buds-find-bad-{}/nested/missing",
+            std::process::id()
+        ));
+        let finder = Finder {
+            sock_file: bad_dir.join("pixel-buds-find.sock"),
+            sink_file: bad_dir.join("pixel-buds-find.sink"),
+            wav_file: bad_dir.join("pixel-buds-find.wav"),
+            players_file: bad_dir.join("pixel-buds-find.players"),
+        };
+
+        let mut spawned = false;
+        let res = finder.run_owned_child(|| {
+            spawned = true;
+            bail!("should not be called")
+        });
+        assert!(res.is_err(), "bind failure must return error");
+        assert!(
+            !spawned,
+            "child spawn closure must not run when control socket bind fails"
+        );
     }
 }
