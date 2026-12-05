@@ -10,6 +10,7 @@ service_dst="${HOME}/.config/systemd/user/pixel-buds.service"
 state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/pixel-buds"
 provenance_stamp="$state_dir/build-provenance.sha256"
 complete_stamp="$state_dir/setup-complete.sha256"
+activated_marker="$state_dir/activated-once"
 lock_file="$state_dir/setup.flock"
 ensure_mode=0
 verify_mode=0
@@ -18,6 +19,16 @@ case "${1:-}" in
   --ensure) ensure_mode=1 ;;
   --verify) verify_mode=1 ;;
 esac
+
+ensure_private_state_dir() {
+  if [[ -L "$state_dir" ]]; then
+    echo "Refusing to use symlinked state directory: $state_dir" >&2
+    return 1
+  fi
+  mkdir -p -m 700 "$state_dir"
+  [[ -d "$state_dir" && ! -L "$state_dir" ]] || return 1
+  chmod 700 "$state_dir"
+}
 
 compute_source_hash() {
   (
@@ -46,14 +57,29 @@ write_stamp_file() {
   local src_hash="$2"
   local bin_hash="$3"
   local unit_hash="$4"
-  mkdir -p -m 700 "$state_dir"
-  chmod 700 "$state_dir"
+  ensure_private_state_dir
+  if [[ -L "$target_file" ]]; then
+    echo "Refusing to overwrite symlinked stamp file: $target_file" >&2
+    return 1
+  fi
   local tmp_stamp
   umask 077
   tmp_stamp="$(mktemp "$state_dir/.stamp.tmp.XXXXXX")"
   printf 'locked-v2 %s %s %s\n' "$src_hash" "$bin_hash" "$unit_hash" > "$tmp_stamp"
-  chmod 600 "$tmp_stamp"
   mv -f "$tmp_stamp" "$target_file"
+}
+
+write_activated_marker() {
+  ensure_private_state_dir
+  if [[ -L "$activated_marker" ]]; then
+    echo "Refusing to overwrite symlinked activation marker: $activated_marker" >&2
+    return 1
+  fi
+  local tmp_marker
+  umask 077
+  tmp_marker="$(mktemp "$state_dir/.activated.tmp.XXXXXX")"
+  printf 'activated-v1\n' > "$tmp_marker"
+  mv -f "$tmp_marker" "$activated_marker"
 }
 
 # Verify an existing unit file at $service_dst belongs to this plugin before overwriting it.
@@ -138,13 +164,16 @@ if (( ensure_mode )) && is_setup_complete; then
   exit 0
 fi
 
-# Kernel-managed flock inside the private 0700 state directory: automatically
-# released by the OS on crash, SIGKILL, or reboot (no stale locks possible).
-mkdir -p -m 700 "$state_dir"
-chmod 700 "$state_dir"
+# Kernel-managed flock inside the private 0700 state directory: refuse linked
+# or non-regular lock files, open without truncation (O_APPEND under umask 077),
+# and rely on the OS kernel to release the lock on crash, SIGKILL, or reboot.
+ensure_private_state_dir
+if [[ -L "$lock_file" ]] || ([[ -e "$lock_file" ]] && [[ ! -f "$lock_file" ]]); then
+  echo "Refusing to use linked or non-regular lock file: $lock_file" >&2
+  exit 1
+fi
 umask 077
-exec 9>"$lock_file"
-chmod 600 "$lock_file"
+exec 9>>"$lock_file"
 if ! flock -w 60 9; then
   echo "Timed out waiting for another pixel-buds setup build to complete." >&2
   exit 1
@@ -172,13 +201,24 @@ if [[ -e "$service_dst" || -L "$service_dst" ]]; then
   fi
 fi
 
-# Track whether initial activation has ever completed previously.
-had_completed_setup=0
-if [[ -f "$complete_stamp" && ! -L "$complete_stamp" ]]; then
-  had_completed_setup=1
+# Preserve prior activation history across failed upgrades: activated-once is
+# separate from current-build completion and is NEVER erased during upgrades.
+# For legacy v1.0/v1.1 installs (owned unit without the v1.1.2 Managed-By header),
+# migrate once so upgrades never re-enable a user-disabled service, while a failed
+# first activation on v1.1.2+ always retries activation.
+has_activated_before=0
+if [[ -f "$activated_marker" && ! -L "$activated_marker" ]]; then
+  has_activated_before=1
+elif [[ -f "$complete_stamp" && ! -L "$complete_stamp" ]]; then
+  write_activated_marker
+  has_activated_before=1
+elif is_owned_unit_file "$service_dst" && ! grep -qxF "# Managed-By: omarchy-plugin-pixel-buds" "$service_dst"; then
+  write_activated_marker
+  has_activated_before=1
 fi
 
-# Invalidate prior stamps before mutating installed artifacts.
+# Invalidate only current-build stamps before mutating installed artifacts;
+# keep $activated_marker intact so failed upgrades never re-enable a disabled service.
 rm -f "$provenance_stamp" "$complete_stamp"
 
 # Build release binary strictly against the reviewed Cargo.lock into a pinned target dir.
@@ -196,8 +236,13 @@ fi
 
 # Atomically install the systemd user unit, reload systemd, and verify effective
 # unit fragment & drop-ins BEFORE replacing the binary or touching service state.
-mkdir -p "$(dirname "$service_dst")"
-tmp_unit="$(mktemp "$(dirname "$service_dst")/.pixel-buds.service.tmp.XXXXXX")"
+service_dir="$(dirname "$service_dst")"
+if [[ -L "$service_dir" ]]; then
+  echo "Refusing to install unit into symlinked directory: $service_dir" >&2
+  exit 1
+fi
+mkdir -p "$service_dir"
+tmp_unit="$(mktemp "$service_dir/.pixel-buds.service.tmp.XXXXXX")"
 install -m644 "$service_src" "$tmp_unit"
 mv -f "$tmp_unit" "$service_dst"
 tmp_unit=""
@@ -205,12 +250,15 @@ systemctl --user daemon-reload
 verify_effective_unit
 
 # Atomically install the built binary.
+if [[ -L "$root/bin" ]]; then
+  echo "Refusing to install binary into symlinked directory: $root/bin" >&2
+  exit 1
+fi
 mkdir -p "$root/bin"
 tmp_bin="$(mktemp "$root/bin/.pixel-buds.tmp.XXXXXX")"
 install -m755 "$built_bin" "$tmp_bin"
 mv -f "$tmp_bin" "$bin_path"
 tmp_bin=""
-chmod +x "$bin_path" "$root/setup"
 
 # Verify sources did not change during the build, then record build provenance
 # so systemd ExecStartPre=setup --verify can validate the new binary.
@@ -227,11 +275,12 @@ write_stamp_file "$provenance_stamp" "$src_hash" "$bin_hash" "$unit_hash"
 # Activate or upgrade the service strictly after effective unit verification.
 if (( ensure_mode )); then
   svc_state="$(systemctl --user is-active pixel-buds.service 2>/dev/null || true)"
-  if (( ! had_completed_setup )); then
-    # First-time activation: must succeed before writing setup-complete.sha256
+  if (( ! has_activated_before )); then
+    # First-time activation: must succeed before recording activated-once & setup-complete
     systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
     systemctl --user enable --now pixel-buds.service
     systemctl --user is-active --quiet pixel-buds.service
+    write_activated_marker
   elif [[ "$svc_state" == "active" || "$svc_state" == "activating" ]]; then
     # Upgrade of an already-running (or ExecStartPre-waiting) service
     systemctl --user restart pixel-buds.service
@@ -243,9 +292,10 @@ else
   systemctl --user enable pixel-buds.service
   systemctl --user restart pixel-buds.service
   systemctl --user is-active --quiet pixel-buds.service
+  write_activated_marker
 fi
 
-# Record setup completion STRICTLY AFTER activation/upgrade succeeds.
+# Record current-build completion STRICTLY AFTER activation/upgrade succeeds.
 write_stamp_file "$complete_stamp" "$src_hash" "$bin_hash" "$unit_hash"
 
 # Populate initial status when the service is running

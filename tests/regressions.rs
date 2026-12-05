@@ -58,8 +58,12 @@ fn setup_enforces_locked_cargo_build_and_flock() {
         "setup must remove any stale target binary before building"
     );
     assert!(
-        setup.contains("flock -w 60 9") && !setup.contains("mkdir \"$lock_dir\""),
-        "setup must use kernel-managed flock instead of a persistent mkdir lock directory"
+        setup.contains("flock -w 60 9")
+            && setup.contains("exec 9>>\"$lock_file\"")
+            && !setup.contains("exec 9>\"$lock_file\"")
+            && !setup.contains("chmod 600 \"$lock_file\"")
+            && !setup.contains("mkdir \"$lock_dir\""),
+        "setup must refuse linked lock files, open lock without truncation (>>), and use kernel flock"
     );
 }
 
@@ -189,7 +193,7 @@ fn setup_ensure_does_not_execute_untrusted_binary_or_touch_stopped_service() {
     fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
     // 1. Without valid stamps, --ensure must NOT execute the canary binary.
-    let _out = Command::new(tmp.join("plugin/setup"))
+    let _out = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -207,7 +211,7 @@ fn setup_ensure_does_not_execute_untrusted_binary_or_touch_stopped_service() {
     fs::write(tmp.join("state/pixel-buds/build-provenance.sha256"), &stamp_line).unwrap();
     fs::write(tmp.join("state/pixel-buds/setup-complete.sha256"), &stamp_line).unwrap();
 
-    let out2 = Command::new(tmp.join("plugin/setup"))
+    let out2 = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -226,7 +230,7 @@ fn setup_ensure_does_not_execute_untrusted_binary_or_touch_stopped_service() {
     );
 
     // 3. --verify succeeds directly and via symlink without executing binary.
-    let verify_ok = Command::new(tmp.join("plugin/setup"))
+    let verify_ok = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--verify")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -252,7 +256,7 @@ fn setup_ensure_does_not_execute_untrusted_binary_or_touch_stopped_service() {
         "[Unit]\n[Service]\nExecStart=old\n",
     )
     .unwrap();
-    let verify_stale_unit = Command::new(tmp.join("plugin/setup"))
+    let verify_stale_unit = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--verify")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -267,7 +271,7 @@ fn setup_ensure_does_not_execute_untrusted_binary_or_touch_stopped_service() {
     )
     .unwrap();
     fs::write(tmp.join("plugin/src/main.rs"), "fn main() { /* updated */ }\n").unwrap();
-    let verify_stale = Command::new(tmp.join("plugin/setup"))
+    let verify_stale = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--verify")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -288,7 +292,7 @@ fn setup_refuses_to_overwrite_foreign_unit_file() {
     let foreign_content = "[Unit]\nDescription=Unrelated User Service\n[Service]\nExecStart=/usr/bin/true\n";
     fs::write(&foreign_unit, foreign_content).unwrap();
 
-    let out = Command::new(tmp.join("plugin/setup"))
+    let out = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -329,7 +333,7 @@ fn setup_refuses_when_effective_unit_has_dropins_or_foreign_fragment() {
     .unwrap();
     fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let out = Command::new(tmp.join("plugin/setup"))
+    let out = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -369,7 +373,7 @@ fn setup_does_not_mark_complete_if_first_activation_fails() {
     // Pre-create leftover setup.flock to verify flock never deadlocks on pre-existing file
     fs::write(tmp.join("state/pixel-buds/setup.flock"), b"").unwrap();
 
-    let out = Command::new(tmp.join("plugin/setup"))
+    let out = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -387,7 +391,7 @@ fn setup_does_not_mark_complete_if_first_activation_fails() {
     );
 
     // A subsequent setup --ensure must NOT falsely report success!
-    let out2 = Command::new(tmp.join("plugin/setup"))
+    let out2 = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -403,6 +407,97 @@ fn setup_does_not_mark_complete_if_first_activation_fails() {
 }
 
 #[test]
+fn failed_upgrade_does_not_reenable_user_disabled_service_on_retry() {
+    let tmp = setup_sandbox("failed-upgrade-disabled");
+    install_mock_cargo_writing_binary(&tmp);
+
+    // Simulate a plugin that previously completed initial activation and whose
+    // service the user then intentionally stopped/disabled (is-active -> inactive).
+    let unit_path = tmp.join("home/.config/systemd/user/pixel-buds.service");
+    fs::copy(repo_root().join("systemd/pixel-buds.service"), &unit_path).unwrap();
+    fs::write(tmp.join("state/pixel-buds/activated-once"), "activated-v1\n").unwrap();
+    fs::write(tmp.join("state/pixel-buds/setup-complete.sha256"), "locked-v2 old old old\n").unwrap();
+
+    // First upgrade attempt fails at daemon-reload (mid-upgrade failure).
+    let mock_systemctl = tmp.join("mockbin/systemctl");
+    fs::write(&mock_systemctl, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+    fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_out = Command::new("bash").arg(tmp.join("plugin/setup"))
+        .arg("--ensure")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("PATH", format!("{}:/usr/bin:/bin", tmp.join("mockbin").display()))
+        .output()
+        .expect("run failing upgrade");
+    assert!(!fail_out.status.success());
+    assert!(
+        tmp.join("state/pixel-buds/activated-once").exists(),
+        "failed upgrade must NOT erase activated-once history"
+    );
+
+    // Second attempt succeeds, while the service remains intentionally stopped/disabled.
+    let enable_log = tmp.join("systemctl-calls.log");
+    fs::write(
+        &mock_systemctl,
+        format!(
+            "#!/usr/bin/env bash\necho \"$*\" >> '{}'\nif [[ \"$*\" == *\"FragmentPath\"* ]]; then echo '{}'; exit 0; fi\nif [[ \"$*\" == *\"DropInPaths\"* ]]; then echo ''; exit 0; fi\nif [[ \"$*\" == *\"daemon-reload\"* ]]; then exit 0; fi\nif [[ \"$*\" == *\"is-active\"* ]]; then echo 'inactive'; exit 3; fi\nexit 0\n",
+            enable_log.display(),
+            unit_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let retry_out = Command::new("bash").arg(tmp.join("plugin/setup"))
+        .arg("--ensure")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("PATH", format!("{}:/usr/bin:/bin", tmp.join("mockbin").display()))
+        .output()
+        .expect("run retry upgrade");
+    assert!(
+        retry_out.status.success(),
+        "retry upgrade should succeed: {}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    let calls = fs::read_to_string(&enable_log).unwrap_or_default();
+    assert!(
+        !calls.contains("enable") && !calls.contains("restart"),
+        "retry after failed upgrade must NOT enable or restart a user-disabled service; calls:\n{}",
+        calls
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn setup_refuses_symlinked_lock_file_and_does_not_truncate_lock() {
+    let tmp = setup_sandbox("symlink-lock");
+    let target = tmp.join("victim.txt");
+    fs::write(&target, "precious-content").unwrap();
+    std::os::unix::fs::symlink(&target, tmp.join("state/pixel-buds/setup.flock")).unwrap();
+
+    let out = Command::new("bash").arg(tmp.join("plugin/setup"))
+        .arg("--ensure")
+        .env("HOME", tmp.join("home"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
+        .output()
+        .expect("run setup --ensure with symlinked lock");
+    assert!(
+        !out.status.success(),
+        "setup must refuse a symlinked lock file"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "precious-content",
+        "symlink target must not be truncated or modified"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn setup_does_not_stamp_if_daemon_reload_fails() {
     let tmp = setup_sandbox("reloadfail");
     install_mock_cargo_writing_binary(&tmp);
@@ -411,7 +506,7 @@ fn setup_does_not_stamp_if_daemon_reload_fails() {
     fs::write(&mock_systemctl, "#!/usr/bin/env bash\nexit 1\n").unwrap();
     fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let out = Command::new(tmp.join("plugin/setup"))
+    let out = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
@@ -448,7 +543,7 @@ fn setup_does_not_stamp_stale_target_binary_when_cargo_writes_elsewhere() {
     .unwrap();
     fs::set_permissions(&mock_cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let out = Command::new(tmp.join("plugin/setup"))
+    let out = Command::new("bash").arg(tmp.join("plugin/setup"))
         .arg("--ensure")
         .env("HOME", tmp.join("home"))
         .env("XDG_STATE_HOME", tmp.join("state"))
