@@ -1,16 +1,85 @@
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(test)]
+use std::path::Path;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
 use anyhow::{bail, Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
 
 pub struct Finder {
-    pid_file: PathBuf,
+    sock_file: PathBuf,
     sink_file: PathBuf,
     wav_file: PathBuf,
     players_file: PathBuf,
+}
+
+struct ActiveChimeGuard<'a> {
+    finder: &'a Finder,
+    child: Child,
+}
+
+impl<'a> ActiveChimeGuard<'a> {
+    fn new(finder: &'a Finder, child: Child) -> Self {
+        Self { finder, child }
+    }
+
+    fn wait_or_stop(&mut self, listener: &UnixListener) {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {}
+            }
+
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0u8; 32];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let msg = String::from_utf8_lossy(&buf[..n]);
+                    if msg.trim().eq_ignore_ascii_case("stop") {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        let _ = stream.write_all(b"stopped\n");
+                        let _ = stream.flush();
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ActiveChimeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.finder.sock_file);
+        let _ = std::fs::remove_file(&self.finder.sink_file);
+        let _ = std::fs::remove_file(&self.finder.wav_file);
+        self.finder.resume_playback();
+    }
+}
+
+fn is_safe_sink_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name.starts_with("bluez_output.")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
 }
 
 impl Finder {
@@ -23,45 +92,48 @@ impl Finder {
                     .unwrap_or_else(|_| crate::pbp::user_home_dir().join(".local/state"))
             });
         let runtime_dir = base_dir.join("pixel-buds");
+        Self::with_dir(runtime_dir)
+    }
+
+    pub fn with_dir(runtime_dir: PathBuf) -> Self {
         crate::pbp::ensure_private_state_dir(&runtime_dir);
 
         Self {
-            pid_file: runtime_dir.join("pixel-buds-find.pid"),
+            sock_file: runtime_dir.join("pixel-buds-find.sock"),
             sink_file: runtime_dir.join("pixel-buds-find.sink"),
             wav_file: runtime_dir.join("pixel-buds-find.wav"),
             players_file: runtime_dir.join("pixel-buds-find.players"),
         }
     }
 
+    /// Ask any currently running locator instance to terminate its owned child
+    /// process and clean up via the private control socket. Never signals
+    /// arbitrary PIDs.
     pub fn stop(&self) {
-        if self.pid_file.exists() {
-            if let Ok(content) = std::fs::read_to_string(&self.pid_file) {
-                if let Ok(pid) = content.trim().parse::<i32>() {
-                    unsafe {
-                        libc::kill(pid, libc::SIGTERM);
-                    }
-                    let _ = Command::new("pkill")
-                        .args(["-P", &pid.to_string()])
-                        .output();
-                }
-            }
-            let _ = std::fs::remove_file(&self.pid_file);
+        if let Ok(mut stream) = UnixStream::connect(&self.sock_file) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.write_all(b"stop\n");
+            let _ = stream.flush();
+            let mut ack = [0u8; 32];
+            let _ = stream.read(&mut ack);
+            return;
         }
 
-        let _ = Command::new("pkill")
-            .args(["-f", "pixel-buds-find-tone"])
-            .output();
-
+        // No active owner listening on the socket; clean up any leftover files.
+        let _ = std::fs::remove_file(&self.sock_file);
         let _ = std::fs::remove_file(&self.sink_file);
         let _ = std::fs::remove_file(&self.wav_file);
-
         self.resume_playback();
     }
 
     fn pause_playback(&self) {
         let Ok(output) = Command::new("busctl")
             .args(["--user", "list", "--no-legend"])
-            .output() else { return; };
+            .output()
+        else {
+            return;
+        };
 
         let text = String::from_utf8_lossy(&output.stdout);
         let mut paused_players = Vec::new();
@@ -74,9 +146,12 @@ impl Finder {
 
             let status_out = Command::new("busctl")
                 .args([
-                    "--user", "get-property", dest,
+                    "--user",
+                    "get-property",
+                    dest,
                     "/org/mpris/MediaPlayer2",
-                    "org.mpris.MediaPlayer2.Player", "PlaybackStatus",
+                    "org.mpris.MediaPlayer2.Player",
+                    "PlaybackStatus",
                 ])
                 .output();
 
@@ -86,9 +161,12 @@ impl Finder {
                     paused_players.push(dest.to_string());
                     let _ = Command::new("busctl")
                         .args([
-                            "--user", "call", dest,
+                            "--user",
+                            "call",
+                            dest,
                             "/org/mpris/MediaPlayer2",
-                            "org.mpris.MediaPlayer2.Player", "Pause",
+                            "org.mpris.MediaPlayer2.Player",
+                            "Pause",
                         ])
                         .output();
                 }
@@ -124,9 +202,12 @@ impl Finder {
                 if !dest.is_empty() {
                     let _ = Command::new("busctl")
                         .args([
-                            "--user", "call", dest,
+                            "--user",
+                            "call",
+                            dest,
                             "/org/mpris/MediaPlayer2",
-                            "org.mpris.MediaPlayer2.Player", "Play",
+                            "org.mpris.MediaPlayer2.Player",
+                            "Play",
                         ])
                         .output();
                 }
@@ -150,12 +231,14 @@ impl Finder {
             let line = line.trim();
             if line.starts_with("Name:") {
                 current_name = line.trim_start_matches("Name:").trim().to_string();
-                if current_name.starts_with("bluez_output.") && fallback_sink.is_none() {
+                if is_safe_sink_name(&current_name) && fallback_sink.is_none() {
                     fallback_sink = Some(current_name.clone());
                 }
             } else if line.starts_with("Description:") {
                 let desc = line.to_lowercase();
-                if current_name.starts_with("bluez_output.") && (desc.contains("pixel buds") || desc.contains("buds")) {
+                if is_safe_sink_name(&current_name)
+                    && (desc.contains("pixel buds") || desc.contains("buds"))
+                {
                     return Ok(current_name);
                 }
             }
@@ -215,6 +298,24 @@ impl Finder {
         Ok(())
     }
 
+    fn bind_control_socket(&self) -> Result<UnixListener> {
+        let _ = std::fs::remove_file(&self.sock_file);
+        let listener = UnixListener::bind(&self.sock_file)
+            .with_context(|| format!("Failed to bind {:?}", self.sock_file))?;
+        let _ = std::fs::set_permissions(&self.sock_file, Permissions::from_mode(0o600));
+        listener
+            .set_nonblocking(true)
+            .context("Failed to set find control socket nonblocking")?;
+        Ok(listener)
+    }
+
+    fn run_owned_child(&self, child: Child) -> Result<()> {
+        let listener = self.bind_control_socket()?;
+        let mut guard = ActiveChimeGuard::new(self, child);
+        guard.wait_or_stop(&listener);
+        Ok(())
+    }
+
     pub fn start(&self, side: &str) -> Result<()> {
         let side = side.to_lowercase();
         if side != "left" && side != "right" && side != "both" {
@@ -222,13 +323,20 @@ impl Finder {
         }
 
         let sink = self.find_sink()?;
+        if !is_safe_sink_name(&sink) {
+            bail!("Invalid audio sink name");
+        }
+
         self.stop();
         self.pause_playback();
 
         let _ = crate::pbp::write_private_atomic(&self.sink_file, sink.as_bytes());
-        self.generate_wav(&side)?;
+        if let Err(e) = self.generate_wav(&side) {
+            self.resume_playback();
+            return Err(e);
+        }
 
-        let mut child = Command::new("paplay")
+        let child = match Command::new("paplay")
             .arg(format!("--device={}", sink))
             .arg("--stream-name=pixel-buds-find-tone")
             .arg(&self.wav_file)
@@ -236,15 +344,70 @@ impl Finder {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("Failed to run paplay")?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&self.sink_file);
+                let _ = std::fs::remove_file(&self.wav_file);
+                self.resume_playback();
+                return Err(e).context("Failed to run paplay");
+            }
+        };
 
-        let pid = child.id();
-        let _ = crate::pbp::write_private_atomic(&self.pid_file, pid.to_string().as_bytes());
+        self.run_owned_child(child)
+    }
 
-        // Wait for child in background or synchronously
-        let _ = child.wait();
-        self.stop();
+    #[cfg(test)]
+    fn sock_path(&self) -> &Path {
+        &self.sock_file
+    }
+}
 
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn safe_sink_name_validation() {
+        assert!(is_safe_sink_name("bluez_output.B8_7B_D4_1D_FE_71.1"));
+        assert!(!is_safe_sink_name("alsa_output.pci-0000"));
+        assert!(!is_safe_sink_name("bluez_output.foo;rm -rf /"));
+        assert!(!is_safe_sink_name(""));
+    }
+
+    #[test]
+    fn stop_terminates_owned_child_via_socket_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("pixel-buds-find-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let finder = Arc::new(Finder::with_dir(dir.clone()));
+
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+
+        let f_bg = Arc::clone(&finder);
+        let handle = thread::spawn(move || f_bg.run_owned_child(child));
+
+        // Wait until control socket is bound
+        for _ in 0..40 {
+            if finder.sock_path().exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(finder.sock_path().exists(), "control socket should be bound");
+
+        // Request stop via Finder::stop() -> owned child must terminate promptly
+        finder.stop();
+        handle.join().expect("thread join").expect("run_owned_child ok");
+
+        assert!(!finder.sock_path().exists(), "socket should be cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

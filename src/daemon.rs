@@ -160,7 +160,7 @@ impl Daemon {
         stream.write_all(payload.as_bytes())?;
         stream.flush()?;
 
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(std::io::Read::take(stream, 65536));
         let mut line = String::new();
         reader.read_line(&mut line)?;
         let resp: DaemonResponse = serde_json::from_str(line.trim())
@@ -623,19 +623,22 @@ impl Daemon {
                                             .unwrap_or(true)
                                     {
                                         last_loud_notify_at = Some(now_inst);
-                                        let _ = std::process::Command::new("notify-send")
-                                            .args([
-                                                "-a",
-                                                "Pixel Buds",
-                                                "-u",
-                                                "normal",
-                                                "Hearing Wellness Alert",
-                                                &format!(
-                                                    "Current sound exposure is {} dB (above 80 dB safe threshold).",
-                                                    hw.live_db
-                                                ),
-                                            ])
-                                            .spawn();
+                                        let live_db = hw.live_db;
+                                        std::thread::spawn(move || {
+                                            let _ = std::process::Command::new("notify-send")
+                                                .args([
+                                                    "-a",
+                                                    "Pixel Buds",
+                                                    "-u",
+                                                    "normal",
+                                                    "Hearing Wellness Alert",
+                                                    &format!(
+                                                        "Current sound exposure is {} dB (above 80 dB safe threshold).",
+                                                        live_db
+                                                    ),
+                                                ])
+                                                .status();
+                                        });
                                     }
                                 } else {
                                     loud_since = None;

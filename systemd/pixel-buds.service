@@ -1,3 +1,4 @@
+# Managed-By: omarchy-plugin-pixel-buds
 [Unit]
 Description=Pixel Buds Pro 2 status bridge for the Omarchy bar
 After=bluetooth.service

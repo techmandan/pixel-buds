@@ -8,7 +8,8 @@ bin_path="$root/bin/pixel-buds"
 service_src="$root/systemd/pixel-buds.service"
 service_dst="${HOME}/.config/systemd/user/pixel-buds.service"
 state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/pixel-buds"
-stamp_file="$state_dir/build-provenance.sha256"
+provenance_stamp="$state_dir/build-provenance.sha256"
+complete_stamp="$state_dir/setup-complete.sha256"
 lock_file="$state_dir/setup.flock"
 ensure_mode=0
 verify_mode=0
@@ -40,22 +41,54 @@ compute_file_hash() {
   sha256sum "$1" | awk '{print $1}'
 }
 
-write_provenance_stamp() {
-  local src_hash="$1"
-  local bin_hash="$2"
-  local unit_hash="$3"
+write_stamp_file() {
+  local target_file="$1"
+  local src_hash="$2"
+  local bin_hash="$3"
+  local unit_hash="$4"
   mkdir -p -m 700 "$state_dir"
   chmod 700 "$state_dir"
   local tmp_stamp
   umask 077
-  tmp_stamp="$(mktemp "$state_dir/.build-provenance.tmp.XXXXXX")"
+  tmp_stamp="$(mktemp "$state_dir/.stamp.tmp.XXXXXX")"
   printf 'locked-v2 %s %s %s\n' "$src_hash" "$bin_hash" "$unit_hash" > "$tmp_stamp"
   chmod 600 "$tmp_stamp"
-  mv -f "$tmp_stamp" "$stamp_file"
+  mv -f "$tmp_stamp" "$target_file"
 }
 
-# Verify build and installed unit provenance purely via SHA-256 hashes without executing the binary.
-is_installed_and_current() {
+# Verify an existing unit file at $service_dst belongs to this plugin before overwriting it.
+is_owned_unit_file() {
+  local path="$1"
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  grep -qxF "# Managed-By: omarchy-plugin-pixel-buds" "$path" && return 0
+  grep -qxF "ExecStart=%h/.config/omarchy/plugins/pixel-buds/bin/pixel-buds daemon" "$path" && return 0
+  return 1
+}
+
+# Verify systemd's effective unit fragment is our exact user unit with zero drop-in overrides.
+verify_effective_unit() {
+  local frag dropins
+  frag="$(systemctl --user show -p FragmentPath --value pixel-buds.service 2>/dev/null || true)"
+  dropins="$(systemctl --user show -p DropInPaths --value pixel-buds.service 2>/dev/null || true)"
+
+  local expected_frag
+  expected_frag="$(realpath -m "$service_dst" 2>/dev/null || echo "$service_dst")"
+  local actual_frag
+  actual_frag="$(realpath -m "$frag" 2>/dev/null || echo "$frag")"
+
+  if [[ -z "$frag" || "$actual_frag" != "$expected_frag" ]]; then
+    echo "Refusing to manage pixel-buds.service: effective FragmentPath ('$frag') does not match '$service_dst'." >&2
+    return 1
+  fi
+  if [[ -n "${dropins// /}" ]]; then
+    echo "Refusing to manage pixel-buds.service: unexpected drop-in overrides detected ($dropins)." >&2
+    return 1
+  fi
+  return 0
+}
+
+stamp_matches_current() {
+  local stamp_file="$1"
   [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || return 1
   [[ -f "$service_src" && ! -L "$service_src" ]] || return 1
   [[ -f "$service_dst" && ! -L "$service_dst" ]] || return 1
@@ -79,18 +112,29 @@ is_installed_and_current() {
   return 0
 }
 
+# Verify build + unit provenance without executing the binary.
+is_provenance_valid() {
+  stamp_matches_current "$provenance_stamp"
+}
+
+# Verify BOTH provenance AND completed activation/setup.
+is_setup_complete() {
+  stamp_matches_current "$provenance_stamp" && stamp_matches_current "$complete_stamp"
+}
+
 # Fail-closed provenance verification mode used by systemd ExecStartPre.
 if (( verify_mode )); then
-  if is_installed_and_current; then
+  if is_provenance_valid; then
     exit 0
   fi
   echo "Refusing to start pixel-buds: binary or unit provenance does not match current locked sources." >&2
   exit 1
 fi
 
-# Fast path in --ensure mode: if binary and installed unit provenance match the
-# current locked sources, exit immediately without touching the service state.
-if (( ensure_mode )) && is_installed_and_current; then
+# Fast path in --ensure mode: only exit early when BOTH provenance AND prior
+# setup/activation completion match the current locked sources (respecting users
+# who intentionally stopped or disabled pixel-buds.service after initial setup).
+if (( ensure_mode )) && is_setup_complete; then
   exit 0
 fi
 
@@ -107,7 +151,7 @@ if ! flock -w 60 9; then
 fi
 
 # Re-check after acquiring the lock in case a concurrent run just completed it.
-if (( ensure_mode )) && is_installed_and_current; then
+if (( ensure_mode )) && is_setup_complete; then
   exit 0
 fi
 
@@ -120,13 +164,22 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-had_service_unit=0
-if [[ -f "$service_dst" ]]; then
-  had_service_unit=1
+# Refuse to overwrite an unrelated or symlinked user unit file.
+if [[ -e "$service_dst" || -L "$service_dst" ]]; then
+  if ! is_owned_unit_file "$service_dst"; then
+    echo "Refusing to overwrite existing foreign or symlinked unit at $service_dst." >&2
+    exit 1
+  fi
 fi
 
-# Invalidate any prior provenance stamp before mutating installed artifacts.
-rm -f "$stamp_file"
+# Track whether initial activation has ever completed previously.
+had_completed_setup=0
+if [[ -f "$complete_stamp" && ! -L "$complete_stamp" ]]; then
+  had_completed_setup=1
+fi
+
+# Invalidate prior stamps before mutating installed artifacts.
+rm -f "$provenance_stamp" "$complete_stamp"
 
 # Build release binary strictly against the reviewed Cargo.lock into a pinned target dir.
 build_target_dir="$root/target"
@@ -141,15 +194,15 @@ if [[ ! -f "$built_bin" || -L "$built_bin" ]]; then
   exit 1
 fi
 
-# Atomically install the systemd user unit and reload systemd BEFORE replacing
-# the binary, so even a hard interruption can never leave an older unit running
-# without the ExecStartPre provenance gate.
+# Atomically install the systemd user unit, reload systemd, and verify effective
+# unit fragment & drop-ins BEFORE replacing the binary or touching service state.
 mkdir -p "$(dirname "$service_dst")"
 tmp_unit="$(mktemp "$(dirname "$service_dst")/.pixel-buds.service.tmp.XXXXXX")"
 install -m644 "$service_src" "$tmp_unit"
 mv -f "$tmp_unit" "$service_dst"
 tmp_unit=""
 systemctl --user daemon-reload
+verify_effective_unit
 
 # Atomically install the built binary.
 mkdir -p "$root/bin"
@@ -159,7 +212,8 @@ mv -f "$tmp_bin" "$bin_path"
 tmp_bin=""
 chmod +x "$bin_path" "$root/setup"
 
-# Verify sources did not change during the build, then record provenance strictly last.
+# Verify sources did not change during the build, then record build provenance
+# so systemd ExecStartPre=setup --verify can validate the new binary.
 post_src_hash="$(compute_source_hash)"
 if [[ "$post_src_hash" != "$src_hash" ]]; then
   echo "Sources changed while building pixel-buds; aborting provenance stamp." >&2
@@ -168,24 +222,31 @@ fi
 
 bin_hash="$(compute_file_hash "$bin_path")"
 unit_hash="$(compute_file_hash "$service_dst")"
-write_provenance_stamp "$src_hash" "$bin_hash" "$unit_hash"
+write_stamp_file "$provenance_stamp" "$src_hash" "$bin_hash" "$unit_hash"
 
+# Activate or upgrade the service strictly after effective unit verification.
 if (( ensure_mode )); then
   svc_state="$(systemctl --user is-active pixel-buds.service 2>/dev/null || true)"
-  if (( ! had_service_unit )); then
-    # True first-time install: enable and start the user service once
+  if (( ! had_completed_setup )); then
+    # First-time activation: must succeed before writing setup-complete.sha256
     systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
     systemctl --user enable --now pixel-buds.service
+    systemctl --user is-active --quiet pixel-buds.service
   elif [[ "$svc_state" == "active" || "$svc_state" == "activating" ]]; then
     # Upgrade of an already-running (or ExecStartPre-waiting) service
     systemctl --user restart pixel-buds.service
+    systemctl --user is-active --quiet pixel-buds.service
   fi
 else
   # Explicit manual invocation: enable and restart the service
   systemctl --user enable --now mpris-proxy.service >/dev/null 2>&1 || true
   systemctl --user enable pixel-buds.service
   systemctl --user restart pixel-buds.service
+  systemctl --user is-active --quiet pixel-buds.service
 fi
+
+# Record setup completion STRICTLY AFTER activation/upgrade succeeds.
+write_stamp_file "$complete_stamp" "$src_hash" "$bin_hash" "$unit_hash"
 
 # Populate initial status when the service is running
 if systemctl --user is-active --quiet pixel-buds.service; then
